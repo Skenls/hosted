@@ -1,0 +1,26 @@
+name: hosted
+services:
+  panel:
+    build: .
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      REDIS_URL: redis://redis:6379
+      HOST_DATA: ${PWD}/data
+      CURSEFORGE_API_KEY: ${CURSEFORGE_API_KEY:-}
+      GAME_BIND: ${GAME_BIND:-127.0.0.1}
+      SECURE_COOKIE: ${SECURE_COOKIE:-false}
+    volumes:
+      - ./data:/panel/data
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      redis:
+        condition: service_healthy
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+    command: ["redis-server", "--save", "", "--appendonly", "no"]

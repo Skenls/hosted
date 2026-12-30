@@ -1,0 +1,420 @@
+use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier, password_hash::SaltString};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use redis::{AsyncCommands, aio::ConnectionManager};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value as V, json};
+use sqlx::{Row, SqlitePool, sqlite::SqliteConnectOptions};
+use std::{collections::HashMap, env, sync::Arc, time::Duration};
+use tokio::{fs, sync::Mutex};
+use tower_http::services::ServeDir;
+use uuid::Uuid;
+mod catalog;
+mod game;
+
+struct App {
+    db: SqlitePool,
+    sessions: ConnectionManager,
+    http: reqwest::Client,
+    lock: Mutex<()>,
+    metrics: Mutex<HashMap<i64, V>>,
+}
+type Shared = Arc<App>;
+struct Error(StatusCode, String);
+impl IntoResponse for Error {
+    fn into_response(self) -> Response {
+        (self.0, Json(json!({"error":self.1}))).into_response()
+    }
+}
+impl From<sqlx::Error> for Error {
+    fn from(e: sqlx::Error) -> Self {
+        if e.as_database_error()
+            .is_some_and(|x| x.is_unique_violation())
+        {
+            bad("Это имя уже занято")
+        } else if matches!(e, sqlx::Error::RowNotFound) {
+            Error(StatusCode::NOT_FOUND, "Запись не найдена".into())
+        } else {
+            eprintln!("SQLite: {e}");
+            unavailable("Ошибка базы данных")
+        }
+    }
+}
+impl From<redis::RedisError> for Error {
+    fn from(_: redis::RedisError) -> Self {
+        unavailable("Хранилище сессий недоступно")
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        eprintln!("IO: {e}");
+        unavailable("Не удалось записать файлы сервера")
+    }
+}
+impl From<reqwest::Error> for Error {
+    fn from(e: reqwest::Error) -> Self {
+        eprintln!("HTTP: {}", e.without_url());
+        unavailable("Источник модов не ответил. Повторите позже")
+    }
+}
+type Result<T = Json<V>> = std::result::Result<T, Error>;
+fn bad(s: &str) -> Error {
+    Error(StatusCode::BAD_REQUEST, s.into())
+}
+fn unavailable(s: &str) -> Error {
+    Error(StatusCode::SERVICE_UNAVAILABLE, s.into())
+}
+fn denied() -> Error {
+    Error(StatusCode::FORBIDDEN, "Нет доступа".into())
+}
+fn unauthorized() -> Error {
+    Error(StatusCode::UNAUTHORIZED, "Войдите в аккаунт".into())
+}
+fn ok() -> Result {
+    Ok(Json(json!({"ok":true})))
+}
+fn uid() -> String {
+    Uuid::new_v4().simple().to_string()
+}
+fn token(h: &HeaderMap) -> String {
+    let sid = h
+        .get("cookie")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .split(';')
+        .find_map(|s| s.trim().strip_prefix("hosted="))
+        .unwrap_or_default();
+    format!("hosted:s:{sid}")
+}
+struct User {
+    id: i64,
+    admin: bool,
+}
+impl User {
+    fn access(&self, id: i64) -> Result<()> {
+        if self.admin || self.id == id {
+            Ok(())
+        } else {
+            Err(denied())
+        }
+    }
+}
+async fn auth(a: &App, h: &HeaderMap) -> Result<User> {
+    let session: Option<String> = a.sessions.clone().get(token(h)).await?;
+    let row = sqlx::query("SELECT id,admin FROM users WHERE id||':'||epoch=? AND blocked=0")
+        .bind(session.ok_or_else(unauthorized)?)
+        .fetch_optional(&a.db)
+        .await?
+        .ok_or_else(unauthorized)?;
+    Ok(User {
+        id: row.get(0),
+        admin: row.get(1),
+    })
+}
+#[derive(Deserialize)]
+struct Credentials {
+    login: String,
+    password: String,
+}
+async fn hash(c: &Credentials) -> Result<String> {
+    if !(3..=32).contains(&c.login.len())
+        || !c
+            .login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || !(10..=128).contains(&c.password.len())
+    {
+        return Err(bad(
+            "Логин от 3 до 32 латинских букв, цифр, точек, дефисов или _. Пароль от 10 до 128 байт",
+        ));
+    }
+    let password = c.password.clone();
+    tokio::task::spawn_blocking(move || {
+        let salt = SaltString::encode_b64(Uuid::new_v4().as_bytes()).unwrap();
+        Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .unwrap()
+            .to_string()
+    })
+    .await
+    .map_err(|_| bad("Не удалось сохранить пароль"))
+}
+async fn login(
+    State(a): State<Shared>,
+    Path(mode): Path<String>,
+    h: HeaderMap,
+    Json(c): Json<Credentials>,
+) -> Result<Response> {
+    let mut redis = a.sessions.clone();
+    if mode == "logout" {
+        let _: usize = redis.del(token(&h)).await?;
+        return Ok((
+            [(
+                "set-cookie",
+                "hosted=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict",
+            )],
+            ok()?,
+        )
+            .into_response());
+    }
+    if c.login.len() > 32 || c.password.len() > 128 {
+        return Err(bad("Слишком длинные данные"));
+    }
+    if mode == "setup" {
+        let pass = hash(&c).await?;
+        if sqlx::query("INSERT INTO users(login,password,admin) SELECT ?,?,1 WHERE NOT EXISTS(SELECT 1 FROM users)").bind(&c.login).bind(pass).execute(&a.db).await?.rows_affected()==0{return Err(denied())}
+    } else if mode != "login" {
+        return Err(denied());
+    }
+    let key = format!("hosted:l:{}", c.login.to_ascii_lowercase());
+    let tries: u32 = redis.incr(&key, 1).await?;
+    if tries == 1 {
+        let _: bool = redis.expire(&key, 60).await?;
+    }
+    if tries > 8 {
+        return Err(Error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Повторите вход через минуту".into(),
+        ));
+    }
+    let fail = || bad("Проверьте логин и пароль или свяжитесь с администратором");
+    let (id, epoch, pass): (i64, i64, String) =
+        sqlx::query_as("SELECT id,epoch,password FROM users WHERE login=? AND blocked=0")
+            .bind(c.login)
+            .fetch_optional(&a.db)
+            .await?
+            .ok_or_else(fail)?;
+    if !tokio::task::spawn_blocking(move || {
+        PasswordHash::new(&pass).is_ok_and(|hash| {
+            Argon2::default()
+                .verify_password(c.password.as_bytes(), &hash)
+                .is_ok()
+        })
+    })
+    .await
+    .unwrap_or(false)
+    {
+        return Err(fail());
+    }
+    let sid = uid();
+    let _: () = redis
+        .set_ex(format!("hosted:s:{sid}"), format!("{id}:{epoch}"), 86400)
+        .await?;
+    let _: usize = redis.del(key).await?;
+    let secure = if env::var("SECURE_COOKIE").as_deref() == Ok("true") {
+        "; Secure"
+    } else {
+        ""
+    };
+    Ok((
+        [(
+            "set-cookie",
+            format!("hosted={sid}; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400{secure}"),
+        )],
+        ok()?,
+    )
+        .into_response())
+}
+#[derive(Deserialize)]
+struct EditUser {
+    id: Option<i64>,
+    login: String,
+    password: String,
+    admin: bool,
+    blocked: bool,
+}
+async fn users(State(a): State<Shared>, h: HeaderMap, Json(e): Json<EditUser>) -> Result {
+    let _g = a.lock.lock().await;
+    let me = auth(&a, &h).await?;
+    if !me.admin || Some(me.id) == e.id {
+        return Err(denied());
+    }
+    let pass = if e.id.is_some() && e.password.is_empty() {
+        None
+    } else {
+        Some(
+            hash(&Credentials {
+                login: e.login.clone(),
+                password: e.password,
+            })
+            .await?,
+        )
+    };
+    if let Some(id) = e.id {
+        sqlx::query("UPDATE users SET password=coalesce(?,password),admin=?,blocked=?,epoch=epoch+1 WHERE id=?").bind(pass).bind(e.admin).bind(e.blocked).bind(id).execute(&a.db).await?;
+    } else {
+        sqlx::query("INSERT INTO users(login,password,admin,blocked) VALUES(?,?,?,?)")
+            .bind(e.login)
+            .bind(pass)
+            .bind(e.admin)
+            .bind(e.blocked)
+            .execute(&a.db)
+            .await?;
+    }
+    ok()
+}
+#[derive(Deserialize)]
+struct Workspace {
+    owner: Option<i64>,
+}
+async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Workspace>) -> Result {
+    let me = match auth(&a, &h).await {
+        Err(Error(StatusCode::UNAUTHORIZED, _)) => {
+            let count: i64 = sqlx::query_scalar("SELECT count(*) FROM users")
+                .fetch_one(&a.db)
+                .await?;
+            return Ok(Json(json!({"setup":count==0})));
+        }
+        x => x?,
+    };
+    let owner = q.owner.unwrap_or(me.id);
+    me.access(owner)?;
+    let rows=sqlx::query("SELECT id,login,admin,blocked,layout,(SELECT count(*) FROM servers WHERE owner=users.id) FROM users WHERE id=? OR ? ORDER BY id").bind(me.id).bind(me.admin).fetch_all(&a.db).await?;
+    let layout = rows
+        .iter()
+        .find(|r| r.get::<i64, _>(0) == owner)
+        .ok_or_else(denied)?
+        .get::<String, _>(4);
+    let users:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<i64,_>(0),"login":r.get::<String,_>(1),"admin":r.get::<bool,_>(2),"blocked":r.get::<bool,_>(3),"count":r.get::<i64,_>(5)})).collect();
+    let servers: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id,config FROM servers WHERE owner=? ORDER BY id")
+            .bind(owner)
+            .fetch_all(&a.db)
+            .await?;
+    let metrics = a.metrics.lock().await;
+    let items: Vec<_> = servers
+        .into_iter()
+        .map(|(id, s)| {
+            let mut v: V = serde_json::from_str(&s).unwrap();
+            v["id"] = json!(id);
+            v["port"] = json!(25564 + id);
+            v["stats"] = metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}));
+            v
+        })
+        .collect();
+    Ok(Json(
+        json!({"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
+    ))
+}
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Position {
+    x: f64,
+    y: f64,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Layout {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    widgets: Option<Vec<String>>,
+    #[serde(default)]
+    positions: HashMap<String, Position>,
+}
+async fn layout(
+    State(a): State<Shared>,
+    h: HeaderMap,
+    Path(id): Path<i64>,
+    Json(v): Json<Layout>,
+) -> Result {
+    auth(&a, &h).await?.access(id)?;
+    let s = json!(v).to_string();
+    let mut keys = std::collections::HashSet::new();
+    if s.len() > 32000
+        || v.widgets.iter().flatten().any(|key| {
+            !matches!(
+                key.as_str(),
+                "cpu" | "ram" | "players" | "clock" | "running"
+            ) || !keys.insert(key)
+        })
+        || v.positions
+            .values()
+            .any(|p| p.x.abs() > 100000. || p.y.abs() > 100000.)
+    {
+        return Err(bad("Некорректная раскладка"));
+    }
+    sqlx::query("UPDATE users SET layout=? WHERE id=?")
+        .bind(s)
+        .bind(id)
+        .execute(&a.db)
+        .await?;
+    ok()
+}
+
+#[tokio::main]
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    fs::create_dir_all("data").await?;
+    let db = SqlitePool::connect_with(
+        SqliteConnectOptions::new()
+            .filename("data/hosted.db")
+            .create_if_missing(true)
+            .foreign_keys(true),
+    )
+    .await?;
+    sqlx::raw_sql(include_str!("schema.sql"))
+        .execute(&db)
+        .await?;
+    let sessions =
+        redis::Client::open(env::var("REDIS_URL").unwrap_or("redis://127.0.0.1:6381".into()))?
+            .get_connection_manager()
+            .await?;
+    let http = reqwest::Client::builder()
+        .user_agent("hosteD/0.1 (Minecraft server manager)")
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let a = Arc::new(App {
+        db,
+        sessions,
+        http,
+        lock: Mutex::new(()),
+        metrics: Mutex::default(),
+    });
+    game::poll(&a).await;
+    let watcher = a.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            game::poll(&watcher).await
+        }
+    });
+    let app = Router::new()
+        .route("/api/workspace", get(workspace))
+        .route("/api/auth/{mode}", post(login))
+        .route("/api/users", post(users))
+        .route("/api/layout/{id}", post(layout))
+        .route("/api/search", get(catalog::search))
+        .route(
+            "/api/upload/{id}",
+            post(catalog::upload).layer(DefaultBodyLimit::max(catalog::LIMIT)),
+        )
+        .route("/api/servers", post(game::save))
+        .route("/api/servers/{id}/{action}", post(game::control))
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                if req.method() != "GET" && !req.headers().get("x-hosted").is_some_and(|h| h == "1")
+                {
+                    return denied().into_response();
+                }
+                let mut r = next.run(req).await;
+                r.headers_mut()
+                    .insert("cache-control", "no-store".parse().unwrap());
+                r
+            },
+        ))
+        .fallback_service(ServeDir::new("web/dist"))
+        .with_state(a);
+    let addr = env::var("BIND").unwrap_or("127.0.0.1:8080".into());
+    let socket = tokio::net::TcpListener::bind(&addr).await?;
+    println!("hosteD http://{addr}");
+    axum::serve(socket, app).await?;
+    Ok(())
+}

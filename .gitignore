@@ -1,0 +1,10 @@
+.cache/
+.env*
+node_modules/
+dist/
+target/
+data/
+*.db*
+*.pem
+*.key
+.DS_Store

@@ -1,0 +1,60 @@
+{
+ "Сервер": {
+  "MOTD":["Описание в списке серверов","Сервер hosteD",100],
+  "MAX_PLAYERS":["Мест для игроков",20,1,200],
+  "PLAYER_IDLE_TIMEOUT":["Кик за простой, мин (0 отключает)",0,0,1440],
+  "HIDE_ONLINE_PLAYERS":["Скрывать имена в списке",false],
+  "ENABLE_WHITELIST":["Только по списку",false],
+  "WHITELIST":["Ники через запятую","",1024],
+  "ENFORCE_WHITELIST":["Отключать удалённых из списка",false],
+  "OPS":["Операторы через запятую","",512],
+  "OP_PERMISSION_LEVEL":["Права операторов",4,1,4],
+  "ENFORCE_SECURE_PROFILE":["Требовать защищённый профиль",true],
+  "PREVENT_PROXY_CONNECTIONS":["Проверять адрес подключения",false],
+  "ACCEPTS_TRANSFERS":["Разрешить переход с других серверов",false]
+ },
+ "Мир":{
+  "SEED":["Сид мира","",80],
+  "LEVEL_TYPE":["Генерация","minecraft:normal",{"minecraft:normal":"Обычная","minecraft:flat":"Плоская","minecraft:large_biomes":"Крупные биомы","minecraft:amplified":"Расширенная","minecraft:single_biome_surface":"Один биом"}],
+  "GENERATOR_SETTINGS":["Параметры генератора (JSON)","{}",1024],
+  "MAX_WORLD_SIZE":["Радиус мира в блоках",29999984,1,29999984],
+  "SPAWN_PROTECTION":["Защита спавна в блоках",16,0,1024],
+  "GENERATE_STRUCTURES":["Деревни и другие постройки",true],
+  "ALLOW_NETHER":["Нижний мир",true],
+  "SPAWN_ANIMALS":["Животные",true],
+  "SPAWN_MONSTERS":["Монстры",true],
+  "SPAWN_NPCS":["Мирные жители",true]
+ },
+ "Игра":{
+  "MODE":["Режим","survival",{"survival":"Выживание","creative":"Творчество","adventure":"Приключение","spectator":"Наблюдение"}],
+  "DIFFICULTY":["Сложность","normal",{"peaceful":"Мирная","easy":"Лёгкая","normal":"Нормальная","hard":"Сложная"}],
+  "FORCE_GAMEMODE":["Сбрасывать режим при входе",false],
+  "PVP":["Урон между игроками",true],
+  "HARDCORE":["Хардкор",false],
+  "ALLOW_FLIGHT":["Разрешить полёт",false],
+  "ENABLE_COMMAND_BLOCK":["Командные блоки",false],
+  "FUNCTION_PERMISSION_LEVEL":["Права функций",2,1,4]
+ },
+ "Нагрузка":{
+  "VIEW_DISTANCE":["Дальность обзора в чанках",10,3,32],
+  "SIMULATION_DISTANCE":["Дальность симуляции",10,3,32],
+  "ENTITY_BROADCAST_RANGE_PERCENTAGE":["Видимость сущностей, %",100,10,1000],
+  "NETWORK_COMPRESSION_THRESHOLD":["Порог сжатия, байт",256,-1,65536],
+  "MAX_TICK_TIME":["Лимит тика, мс",60000,-1,600000],
+  "MAX_CHAINED_NEIGHBOR_UPDATES":["Цепочка обновлений блоков",1000000,-1,10000000],
+  "RATE_LIMIT":["Пакетов в секунду (0 без лимита)",0,0,100000],
+  "REGION_FILE_COMPRESSION":["Сжатие регионов","deflate",{"deflate":"Deflate","lz4":"LZ4","none":"Без сжатия"}],
+  "SYNC_CHUNK_WRITES":["Синхронная запись чанков",true],
+  "USE_NATIVE_TRANSPORT":["Нативный сетевой транспорт",true]
+ },
+ "Оформление":{
+  "RESOURCE_PACK":["Адрес набора ресурсов (HTTPS)","",512],
+  "RESOURCE_PACK_SHA1":["Контрольная сумма SHA-1","",40],
+  "RESOURCE_PACK_ID":["UUID набора","",36],
+  "RESOURCE_PACK_PROMPT":["Приглашение установить набор","",160],
+  "RESOURCE_PACK_ENFORCE":["Требовать набор ресурсов",false],
+  "LOG_IPS":["Сохранять адреса в журнале",false],
+  "BROADCAST_CONSOLE_TO_OPS":["Сообщения консоли операторам",true],
+  "BROADCAST_RCON_TO_OPS":["Сообщения RCON операторам",false]
+ }
+}
