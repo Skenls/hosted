@@ -5,9 +5,17 @@ pub struct Capacity {
     cpu: i64,
     ram: i64,
     load: f64,
+    #[serde(default)]
+    cores: i64,
+    #[serde(default)]
+    memory: i64,
+    #[serde(default)]
+    usage: f64,
+    #[serde(default)]
+    reserved: i64,
 }
 impl Capacity {
-    fn fits(&self, c: &Config) -> bool {
+    pub fn fits(&self, c: &Config) -> bool {
         self.cpu >= c.cpu as i64 && self.ram >= c.ram as i64
     }
 }
@@ -15,7 +23,7 @@ async fn capacity() -> Result<Capacity> {
     let raw = docker(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).await?;
     let (cpu, mem) = raw
         .split_once(' ')
-        .ok_or_else(|| unavailable("Docker info"))?;
+        .ok_or_else(|| unavailable("Нет данных о ресурсах"))?;
     let cpu = cpu.parse::<i64>().unwrap_or_default();
     let mem = mem.parse::<i64>().unwrap_or_default() / 1048576;
     let stats = docker(&[
@@ -58,6 +66,10 @@ async fn capacity() -> Result<Capacity> {
     Ok(Capacity {
         cpu: (cpu - allocated).clamp(0, 4),
         ram: ((mem - used.ceil() as i64 - 1280) / 1024).clamp(0, 8),
+        cores: cpu,
+        memory: mem,
+        usage: (busy / cpu as f64).clamp(0., 100.),
+        reserved: used.ceil() as i64,
         load: ((busy / 100. + allocated as f64) / cpu as f64 + used / mem as f64) / 3.,
     })
 }
@@ -65,7 +77,7 @@ pub struct Node {
     pub id: i64,
     url: String,
     key: String,
-    enabled: bool,
+    pub enabled: bool,
 }
 impl Node {
     fn from(row: sqlx::sqlite::SqliteRow) -> Self {
@@ -82,13 +94,13 @@ impl Node {
             .and_then(|u| u.host_str().map(str::to_owned))
             .unwrap_or_default()
     }
-    fn request(&self, a: &App, path: &str) -> reqwest::RequestBuilder {
+    pub fn request(&self, a: &App, path: &str) -> reqwest::RequestBuilder {
         a.http
             .post(format!("{}/worker/{path}", self.url))
             .bearer_auth(&self.key)
             .timeout(Duration::from_secs(8))
     }
-    async fn capacity(&self, a: &App) -> Result<Capacity> {
+    pub async fn capacity(&self, a: &App) -> Result<Capacity> {
         if self.id == 0 {
             return capacity().await;
         }
@@ -118,14 +130,14 @@ impl Node {
         }
         let req = self.request(a, &format!("{id}/{action}")).json(&c);
         let req = match action {
-            "start" => req.timeout(Duration::from_secs(620)),
-            "stop" => req.timeout(Duration::from_secs(60)),
+            "start" | "prepare" => req.timeout(Duration::from_secs(620)),
+            "stop" | "delete" | "resume" => req.timeout(Duration::from_secs(120)),
             _ => req,
         };
         let res = req.send().await.map_err(|_| down())?;
         if !res.status().is_success() {
             return Err(unavailable(
-                "Узел отклонил команду. Проверьте состояние ядра и Docker",
+                "Узел отклонил команду. Проверьте состояние ядра и доступность узла",
             ));
         }
         res.json().await.map_err(|_| down())
@@ -143,7 +155,7 @@ pub async fn assigned(a: &App, id: i64) -> Result<Option<Node>> {
     .await?
     .map(Node::from))
 }
-async fn nodes(a: &App) -> Result<Vec<Node>> {
+pub async fn nodes(a: &App) -> Result<Vec<Node>> {
     Ok(
         sqlx::query("SELECT id,url,secret,enabled FROM nodes ORDER BY id")
             .fetch_all(&a.db)
@@ -160,8 +172,10 @@ pub async fn refresh(a: &Shared) -> Result<()> {
         jobs.spawn(async move { (n.id, n.capacity(&a).await) });
     }
     let mut map = HashMap::new();
-    while let Some(Ok((id, Ok(cap)))) = jobs.join_next().await {
-        map.insert(id, cap);
+    while let Some(result) = jobs.join_next().await {
+        if let Ok((id, Ok(cap))) = result {
+            map.insert(id, cap);
+        }
     }
     *a.caps.lock().await = map;
     Ok(())
@@ -169,7 +183,7 @@ pub async fn refresh(a: &Shared) -> Result<()> {
 pub async fn list(a: &App, admin: bool) -> Result<Vec<V>> {
     let all = nodes(a).await?;
     let caps = a.caps.lock().await;
-    Ok(all.iter().filter(|n|admin || n.enabled).map(|n|json!({"id":n.id,"url":if admin{&n.url}else{""},"enabled":n.enabled,"capacity":caps.get(&n.id)})).collect())
+    Ok(all.iter().filter(|n|admin || n.enabled).map(|n|json!({"id":n.id,"url":if admin{&n.url}else{""},"enabled":n.enabled,"capacity":caps.get(&n.id).map(|cap|if admin {json!(cap)}else{json!({"cpu":cap.cpu,"ram":cap.ram})})})).collect())
 }
 pub async fn select(a: &Shared, id: Option<i64>, c: &Config, live: bool) -> Result<Node> {
     let fixed = if let Some(id) = id {
@@ -199,10 +213,10 @@ pub struct Edit {
     enabled: bool,
 }
 pub async fn manage(State(a): State<Shared>, h: HeaderMap, Json(e): Json<Edit>) -> Result {
+    let _guard = a.lock.lock().await;
     if !auth(&a, &h).await?.admin {
         return Err(denied());
     }
-    let _guard = a.lock.lock().await;
     if let Some(id) = e.id {
         sqlx::query("UPDATE nodes SET enabled=? WHERE id=?")
             .bind(e.enabled)
@@ -268,6 +282,7 @@ pub fn worker(key: String) -> Router {
             "/worker/jar",
             post(|b: Bytes| async move { catalog::store(&b).await.map(Json) }),
         )
+        .route("/worker/archive/{id}/{token}", post(migration::archive))
         .route("/worker/{id}/{action}", post(agent))
         .layer(DefaultBodyLimit::max(catalog::LIMIT))
         .layer(axum::middleware::from_fn(
@@ -285,4 +300,20 @@ pub fn worker(key: String) -> Router {
                 }
             },
         ))
+}
+
+pub async fn fleet(a: &App) -> Result<Vec<V>> {
+    let rows=sqlx::query("SELECT s.id,login,config,node,source,target,phase,error FROM servers s JOIN users u ON u.id=s.owner JOIN placement p ON p.server=s.id LEFT JOIN moves m ON m.server=s.id ORDER BY s.id")
+        .fetch_all(&a.db).await?;
+    let metrics = a.metrics.lock().await;
+    let mut items = vec![];
+    for r in rows {
+        let id: i64 = r.get(0);
+        let c: V =
+            serde_json::from_str(r.get(2)).map_err(|_| bad("Не удалось прочитать конфигурацию"))?;
+        items.push(json!({"id":id,"owner":r.get::<String,_>(1),"name":c["name"],"cover":c["cover"],"ram":c["ram"],"cpu":c["cpu"],"node":r.get::<Option<i64>,_>(3),
+            "source":r.get::<Option<i64>,_>(4),"target":r.get::<Option<i64>,_>(5),"phase":r.get::<Option<String>,_>(6),"error":r.get::<Option<String>,_>(7),
+            "stats":metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}))}));
+    }
+    Ok(items)
 }

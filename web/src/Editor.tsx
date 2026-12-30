@@ -63,7 +63,7 @@ function Catalog({
     }
   }, [q, source, c.version, c.loader])
   if (['Paper', 'Vanilla'].includes(c.loader))
-    return <p>Для модов выберите Fabric, Forge или NeoForge в разделе «Сборка».</p>
+    return <p>Для модов создайте ядро с Fabric, Forge или NeoForge.</p>
   return (
     <>
       <div className="row">
@@ -97,7 +97,7 @@ function Catalog({
         ))}
       </div>
       {!available ? (
-        <p>Для CurseForge администратору нужно задать CURSEFORGE_API_KEY.</p>
+        <p>Администратор ещё не подключил CurseForge.</p>
       ) : (
         <>
           <label className="search">
@@ -144,6 +144,15 @@ function Catalog({
     </>
   )
 }
+const commands = [
+  ['tp', 'Телепортация', 'Можно перемещать себя и других игроков. Включает /teleport.'],
+  ['time', 'Время', 'Узнать или изменить время суток.'],
+  ['weather', 'Погода', 'Включить дождь, грозу или ясную погоду.'],
+  ['seed', 'Сид', 'Узнать сид этого мира.'],
+  ['spawnpoint', 'Возрождение', 'Назначить точку возрождения себе или другому игроку.'],
+  ['locate', 'Поиск', 'Найти координаты биомов и построек.'],
+  ['gamemode', 'Режим игры', 'Можно включить творческий режим себе и другим.'],
+]
 type Props = {
   space: Space
   server?: Server
@@ -177,7 +186,10 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
   const maxCpu = guest ? 4 : Math.max(0, ...nodes.map((n) => n.cpu))
   const maxRam = guest ? 8 : Math.max(0, ...nodes.filter((n) => n.cpu >= c.cpu).map((n) => n.ram))
   const fits = c.cpu <= maxCpu && c.ram <= maxRam
-  const charge = Math.max(0, [1000, 2500, 700][file ? 1 : preset] - (server?.tier || 0))
+  const charge = server ? 0 : [1000, 2500, 700][preset]
+  const selected = c.commands || []
+  const [major, minor] = c.version.split('.').map(Number)
+  const grants = major > 1 || minor >= 13
   function supportsNeo(version: string) {
     const [major, minor, patchVersion] = version.split('.').map(Number)
     return major > 1 || minor > 20 || (minor === 20 && patchVersion >= 2)
@@ -191,7 +203,7 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
     )
       return
     pick(undefined)
-    patch({ mods: [], ...p })
+    patch({ mods: [], commands: [], ...p })
   }
   function save() {
     if (!c.name.trim()) {
@@ -213,7 +225,7 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
   return (
     <>
       <div className="tabs sections">
-        {['Сборка', 'Моды', ...Object.keys(schema)].map((t) => (
+        {['Сборка', 'Моды', ...Object.keys(schema), 'Разрешённые команды'].map((t) => (
           <button key={t} className={tab === t ? 'chosen' : ''} onClick={() => show(t)}>
             {t}
           </button>
@@ -247,71 +259,82 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
                 </button>
               ))}
             </div>
-            <h3>Ядро</h3>
-            <div className="presets">
-              {[Box, Layers, Boxes].slice(0, canRecommend ? 3 : 2).map((Icon, i) => (
-                <button
-                  className={preset === i ? 'chosen' : ''}
-                  key={i}
-                  onClick={() => {
-                    if (i !== preset)
-                      engine(
-                        i === 2
-                          ? { loader: 'Fabric', mods: recommended }
-                          : { loader: i ? 'Fabric' : 'Paper' },
-                      )
-                  }}
-                >
-                  <Icon />
-                  {['Лёгкое', 'Модовое', 'Рекомендуемое'][i]}
-                  <small>{['Без модов', 'Свой набор модов', 'Fabric + 3 мода'][i]}</small>
-                </button>
-              ))}
-            </div>
-            {preset === 2 && (
+            {server ? (
               <p>
-                Fabric API, Lithium и FerriteCore для Minecraft {c.version}. Список можно изменить во вкладке
-                «Моды».
+                {c.loader} {c.version}
               </p>
+            ) : (
+              <>
+                <h3>Ядро</h3>
+                <div className="presets">
+                  {[Box, Layers, Boxes].slice(0, canRecommend ? 3 : 2).map((Icon, i) => (
+                    <button
+                      className={preset === i ? 'chosen' : ''}
+                      key={i}
+                      onClick={() => {
+                        if (i !== preset)
+                          engine(
+                            i === 2
+                              ? { loader: 'Fabric', mods: recommended }
+                              : { loader: i ? 'Fabric' : 'Paper' },
+                          )
+                      }}
+                    >
+                      <Icon />
+                      {['Лёгкое', 'Модовое', 'Рекомендуемое'][i]}
+                      <small>{['Без модов', 'Свой набор модов', 'Fabric + 3 мода'][i]}</small>
+                    </button>
+                  ))}
+                </div>
+                {preset === 2 && (
+                  <p>
+                    Fabric API, Lithium и FerriteCore для Minecraft {c.version}. Список можно изменить во
+                    вкладке «Моды».
+                  </p>
+                )}
+                <div className="formgrid">
+                  <label>
+                    Версия Minecraft
+                    <select
+                      value={c.version}
+                      onChange={(e) => {
+                        const version = e.target.value
+                        engine({
+                          version,
+                          loader:
+                            c.loader === 'NeoForge' && !supportsNeo(version)
+                              ? 'Fabric'
+                              : c.loader === 'Paper' && /^1\.([0-7])($|\.)/.test(version)
+                                ? 'Vanilla'
+                                : c.loader,
+                          mods: preset === 2 && versions.recommended.includes(version) ? recommended : [],
+                        })
+                      }}
+                    >
+                      {versions.releases.map((v) => (
+                        <option key={v}>{v}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label>
+                    Загрузчик
+                    <select value={c.loader} onChange={(e) => engine({ loader: e.target.value })}>
+                      {(preset
+                        ? ['Fabric', 'Forge', ...(neo ? ['NeoForge'] : [])]
+                        : ['Paper', 'Vanilla']
+                      ).map((l) => (
+                        <option key={l}>{l}</option>
+                      ))}
+                    </select>
+                  </label>
+                </div>
+              </>
             )}
             <div className="formgrid">
-              <label>
-                Версия Minecraft
-                <select
-                  value={c.version}
-                  onChange={(e) => {
-                    const version = e.target.value
-                    engine({
-                      version,
-                      loader:
-                        c.loader === 'NeoForge' && !supportsNeo(version)
-                          ? 'Fabric'
-                          : c.loader === 'Paper' && /^1\.([0-7])($|\.)/.test(version)
-                            ? 'Vanilla'
-                            : c.loader,
-                      mods: preset === 2 && versions.recommended.includes(version) ? recommended : [],
-                    })
-                  }}
-                >
-                  {versions.releases.map((v) => (
-                    <option key={v}>{v}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Загрузчик
-                <select value={c.loader} onChange={(e) => engine({ loader: e.target.value })}>
-                  {(preset ? ['Fabric', 'Forge', ...(neo ? ['NeoForge'] : [])] : ['Paper', 'Vanilla']).map(
-                    (l) => (
-                      <option key={l}>{l}</option>
-                    ),
-                  )}
-                </select>
-              </label>
               {(['ram', 'cpu'] as const).map((k) => (
                 <label key={k}>
                   <span className="row">
-                    {k === 'ram' ? 'Память Java' : 'Потоки CPU'}
+                    {k === 'ram' ? 'Память' : 'Потоки CPU'}
                     <b>
                       {c[k]}
                       {k === 'ram' ? ' ГБ' : ''}
@@ -347,16 +370,39 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
                   : 'Нет свободных игровых узлов.'}
               </p>
             )}
-            {server && (c.loader !== server.loader || c.version !== server.version) && (
-              <p>
-                Другая версия или загрузчик откроет отдельный мир. Чтобы вернуться к прежнему, выберите
-                прошлую комбинацию.
-              </p>
-            )}
             <button className="line" onClick={() => show('Мир')}>
               Настроить мир <ChevronRight />
             </button>
           </>
+        ) : tab === 'Разрешённые команды' ? (
+          grants ? (
+            <>
+              <h3>Доступны всем игрокам</h3>
+              <p>
+                Разрешения действуют с нового запуска. Права оператора игрокам не нужны. Плагины и моды могут
+                вводить свои ограничения.
+              </p>
+              {commands.map(([cmd, title, desc]) => (
+                <label key={cmd} className="toggle grant">
+                  <span>
+                    <b>/{cmd}</b> {title}
+                    <small>{desc}</small>
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={selected.includes(cmd)}
+                    onChange={(e) =>
+                      patch({
+                        commands: e.target.checked ? [...selected, cmd] : selected.filter((s) => s !== cmd),
+                      })
+                    }
+                  />
+                </label>
+              ))}
+            </>
+          ) : (
+            <p>Разрешения для отдельных команд доступны с Minecraft 1.13.</p>
+          )
         ) : tab === 'Моды' ? (
           <>
             {admin && preset !== 0 && (
@@ -371,7 +417,7 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
           </>
         ) : (
           <>
-            {tab === 'Мир' && (
+            {!server && tab === 'Мир' && (
               <>
                 <div className="presets">
                   {[Trees, Mountain, Snowflake].map((Icon, i) => (
@@ -397,10 +443,7 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
                     </button>
                   ))}
                 </div>
-                <p>
-                  Сид и тип генерации действуют при создании нового мира. Изменение этих полей не пересоздаёт
-                  существующую карту.
-                </p>
+                <p>Сид, генерацию и хардкор можно выбрать только при создании ядра.</p>
               </>
             )}
             <div className="formgrid">
@@ -411,6 +454,11 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
                 </p>
               )}
               {Object.entries(group).map(([k, spec]) => {
+                if (
+                  server &&
+                  ['SEED', 'LEVEL_TYPE', 'GENERATOR_SETTINGS', 'GENERATE_STRUCTURES', 'HARDCORE'].includes(k)
+                )
+                  return null
                 const [label, def, option, max] = spec as [
                     string,
                     unknown,
@@ -478,9 +526,7 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
         <small>
           {warning ||
             (space.billing
-              ? (charge ? (server ? 'Доплата ' : 'Создание ') + money(charge) + ' · ' : '') +
-                money(rate(c)) +
-                '/ч'
+              ? (charge ? 'Создание ' + money(charge) + ' · ' : '') + money(rate(c)) + '/ч'
               : guest
                 ? 'Демо сохраняется в этом браузере'
                 : 'Автостоп через 10 минут без игроков')}

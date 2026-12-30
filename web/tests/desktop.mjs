@@ -39,7 +39,7 @@ try {
   await modal.getByText('Создать ядро', { exact: true }).last().click()
   await page.getByText('Сад', { exact: true }).click()
   await modal.getByText('Игра', { exact: true }).click()
-  assert(await page.getByLabel('Хардкор').isChecked())
+  assert.equal(await page.getByLabel('Хардкор').count(),0)
   await page.keyboard.press('Escape')
   for (const width of [1440, 820, 390, 375]) {
     await page.setViewportSize({ width, height: 844 })

@@ -1,0 +1,5 @@
+# Apply after compose.cluster.yaml, only once local worlds have moved away.
+services:
+  panel:
+    volumes: !override
+      - ./data:/panel/data

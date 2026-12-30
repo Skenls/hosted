@@ -9,6 +9,8 @@ pub struct Config {
     pub version: String,
     pub ram: u8,
     pub cpu: u8,
+    #[serde(default)]
+    pub commands: Vec<String>,
     pub settings: HashMap<String, V>,
     pub mods: Vec<catalog::Mod>,
 }
@@ -26,6 +28,14 @@ fn validate(c: &Config) -> Result<()> {
             "Paper" | "Vanilla" | "Forge" | "Fabric" | "NeoForge"
         )
         || c.loader == "NeoForge" && c.version == "1.20.1"
+        || c.commands.len() > 7
+        || (!c.commands.is_empty() && version(&c.version) < (1, 13, 0))
+        || c.commands.iter().any(|cmd| {
+            !matches!(
+                cmd.as_str(),
+                "tp" | "time" | "weather" | "seed" | "spawnpoint" | "locate" | "gamemode"
+            )
+        })
         || c.mods.len() > 64
         || matches!(c.loader.as_str(), "Paper" | "Vanilla") && !c.mods.is_empty()
     {
@@ -101,25 +111,11 @@ pub async fn read(a: &App, id: i64) -> Result<(i64, Config)> {
     Ok((owner, c))
 }
 pub async fn update(a: &App, id: i64, c: &Config) -> Result<()> {
-    let mut tx = a.db.begin_with("BEGIN IMMEDIATE").await?;
-    let (owner, tier): (i64, i64) =
-        sqlx::query_as("SELECT owner,tier FROM servers JOIN placement ON server=id WHERE id=?")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let price = billing::tier(c);
-    billing::charge(&mut tx, owner, price - tier).await?;
-    sqlx::query("UPDATE placement SET tier=max(tier,?) WHERE server=?")
-        .bind(price)
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     sqlx::query("UPDATE servers SET config=? WHERE id=?")
         .bind(json!(c).to_string())
         .bind(id)
-        .execute(&mut *tx)
+        .execute(&a.db)
         .await?;
-    tx.commit().await?;
     Ok(())
 }
 #[derive(Deserialize)]
@@ -141,7 +137,6 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
     {
         return Err(bad("Выберите стабильную версию Minecraft"));
     }
-    cluster::select(&a, input.id, &c, false).await?;
     if input.id.is_none() {
         billing::funds(&a, input.owner, billing::tier(&c)).await?;
     }
@@ -153,10 +148,25 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
             return Err(denied());
         }
         snapshot = Some(json!(old));
-        if old.loader == c.loader && old.version == c.version {
-            previous = old.mods
+        if old.loader != c.loader
+            || old.version != c.version
+            || [
+                "SEED",
+                "LEVEL_TYPE",
+                "GENERATOR_SETTINGS",
+                "GENERATE_STRUCTURES",
+                "HARDCORE",
+            ]
+            .iter()
+            .any(|&key| old.settings[key] != c.settings[key])
+        {
+            return Err(bad(
+                "Версию, загрузчик и генерацию мира выбирают при создании ядра",
+            ));
         }
+        previous = old.mods;
     }
+    cluster::select(&a, input.id, &c, false).await?;
     let mut seen = std::collections::HashSet::new();
     for m in &mut c.mods {
         if m.title.len() > 180 || m.title.is_empty() {
@@ -206,27 +216,32 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
 
 pub async fn docker(args: &[&str]) -> Result<String> {
     let output = tokio::time::timeout(
-        Duration::from_secs(if args[0] == "run" { 600 } else { 60 }),
+        Duration::from_secs(if matches!(args[0], "run" | "create") {
+            600
+        } else {
+            60
+        }),
         Command::new("docker")
             .args(args)
+            .env("RCON_PASSWORD", uid())
             .kill_on_drop(true)
             .output(),
     )
     .await
-    .map_err(|_| unavailable("Docker не ответил вовремя"))?
-    .map_err(|_| unavailable("Docker CLI не найден"))?;
+    .map_err(|_| unavailable("Сервер не ответил вовремя"))?
+    .map_err(|_| unavailable("Служба запуска недоступна"))?;
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
     } else {
         Err(unavailable(
-            "Ошибка Docker. Проверьте демон, образ, память и свободный порт",
+            "Сервер не выполнил операцию. Проверьте доступность ресурсов и порта",
         ))
     }
 }
-fn name(id: i64) -> String {
+pub fn name(id: i64) -> String {
     format!("hosted-mc-{id}")
 }
-async fn status(id: i64) -> Result<String> {
+pub async fn status(id: i64) -> Result<String> {
     docker(&[
         "ps",
         "-a",
@@ -238,12 +253,13 @@ async fn status(id: i64) -> Result<String> {
     .await
 }
 pub async fn ensure_off(a: &App, id: i64) -> Result<()> {
+    migration::idle(a, id).await?;
     if let Some(node) = cluster::assigned(a, id).await? {
         node.command(a, id, "off", None).await?;
     }
     Ok(())
 }
-async fn local_off(id: i64) -> Result<()> {
+pub async fn local_off(id: i64) -> Result<()> {
     if !matches!(
         status(id).await?.as_str(),
         "" | "exited" | "dead" | "created"
@@ -252,7 +268,7 @@ async fn local_off(id: i64) -> Result<()> {
     }
     Ok(())
 }
-async fn launch(id: i64, c: &Config) -> Result<()> {
+async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
     validate(c)?;
     let n = name(id);
     let net = format!("{n}-net");
@@ -290,8 +306,7 @@ async fn launch(id: i64, c: &Config) -> Result<()> {
     let memory = format!("{}m", c.ram as u32 * 1024 + 768);
     let cpu = c.cpu.to_string();
     let mut args = vec![
-        "run",
-        "-d",
+        if create_only { "create" } else { "run" },
         "--name",
         &n,
         "--network",
@@ -318,7 +333,12 @@ async fn launch(id: i64, c: &Config) -> Result<()> {
         "-v",
         &mount,
     ];
+    if !create_only {
+        args.push("-d");
+    }
+    let grant_mount = format!("{root}/grants-{id}.jar:/grants.jar:ro");
     let mut vars = vec![
+        "RCON_PASSWORD".into(),
         "EULA=TRUE".into(),
         "ENABLE_AUTOSTOP=TRUE".into(),
         "AUTOSTOP_TIMEOUT_EST=600".into(),
@@ -331,6 +351,20 @@ async fn launch(id: i64, c: &Config) -> Result<()> {
         format!("VERSION={}", c.version),
         format!("MEMORY={}G", c.ram),
     ];
+    if !c.commands.is_empty() {
+        fs::copy("target/grants.jar", format!("data/grants-{id}.jar"))
+            .await
+            .map_err(|_| unavailable("На узле нет модуля разрешённых команд"))?;
+        args.extend(["-v", &grant_mount]);
+        let mut grants = c.commands.clone();
+        if grants.iter().any(|s| s == "tp") {
+            grants.push("teleport".into())
+        }
+        vars.push(format!(
+            "JVM_OPTS=-javaagent:/grants.jar={}",
+            grants.join(",")
+        ));
+    }
     for (k, v) in &c.settings {
         if k == "ENFORCE_SECURE_PROFILE" && c.settings["ONLINE_MODE"] == false {
             vars.push("ENFORCE_SECURE_PROFILE=false".into());
@@ -371,6 +405,7 @@ pub async fn control(
     let me = auth(&a, &h).await?;
     let (owner, c) = read(&a, id).await?;
     me.access(owner)?;
+    migration::idle(&a, id).await?;
     let node = cluster::assigned(&a, id).await?;
     match action.as_str() {
         "start" if op.eula => {
@@ -429,13 +464,25 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
         "stop" => {
             docker(&["stop", &n]).await?;
         }
+        "prepare" => {
+            if !status(id).await?.is_empty() {
+                return Err(bad("На узле уже есть это ядро"));
+            }
+            launch(id, c.ok_or_else(denied)?, true).await?;
+        }
+        "resume" => {
+            docker(&["start", &n]).await?;
+        }
         "start" | "delete" => {
+            if action == "delete" && status(id).await? == "running" {
+                docker(&["stop", &n]).await?;
+            }
             local_off(id).await?;
             if !status(id).await?.is_empty() {
                 docker(&["rm", &n]).await?;
             }
             if action == "start" {
-                launch(id, c.ok_or_else(denied)?).await?;
+                launch(id, c.ok_or_else(denied)?, false).await?;
             } else {
                 let net = format!("{n}-net");
                 if !docker(&["network", "ls", "--filter", &format!("name=^{net}$"), "-q"])
@@ -443,6 +490,17 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
                     .is_empty()
                 {
                     docker(&["network", "rm", &net]).await?;
+                }
+                for volume in migration::volumes(id).await? {
+                    docker(&["volume", "rm", &volume]).await?;
+                }
+                let mods = format!("data/mods/{id}");
+                if fs::try_exists(&mods).await? {
+                    fs::remove_dir_all(mods).await?;
+                }
+                let grants = format!("data/grants-{id}.jar");
+                if fs::try_exists(&grants).await? {
+                    fs::remove_file(grants).await?;
                 }
             }
         }
@@ -528,7 +586,7 @@ async fn monitor(a: Shared, id: i64, generation: i64) -> Result<()> {
 }
 pub async fn poll(a: &Shared) {
     let Ok(ids) = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT server,generation FROM placement WHERE node IS NOT NULL",
+        "SELECT server,generation FROM placement WHERE node IS NOT NULL AND server NOT IN (SELECT server FROM moves WHERE phase IN ('copy','rollback'))",
     )
     .fetch_all(&a.db)
     .await
@@ -565,9 +623,28 @@ mod tests {
             loader: "Fabric".into(),
             cpu: 2,
             ram: 3,
+            commands: vec![],
             mods: vec![],
             settings,
         }
+    }
+    #[test]
+    fn creation_prices() {
+        let mut c = config();
+        assert_eq!(billing::tier(&c), 2500);
+        c.loader = "Paper".into();
+        assert_eq!(billing::tier(&c), 1000);
+        c.loader = "Fabric".into();
+        c.mods = ["gvQqBUqZ", "P7dR8mSH", "uXXizFIs"]
+            .iter()
+            .map(|id| catalog::Mod {
+                key: id.to_string(),
+                title: id.to_string(),
+                source: "Modrinth".into(),
+                file: String::new(),
+            })
+            .collect();
+        assert_eq!(billing::tier(&c), 700);
     }
     #[test]
     fn only_known_properties_are_passed_to_docker() {

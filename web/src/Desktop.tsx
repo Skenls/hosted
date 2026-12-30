@@ -89,7 +89,7 @@ function Card({ s, open, power, menu }: Actions & { s: Server }) {
             <Cpu />
             {st.cpu == null ? (off ? '0%' : '—') : Math.round(st.cpu / s.cpu) + '%'}
           </span>
-          <span title="Память контейнера">
+          <span title="Занято памяти">
             <MemoryStick />
             {st.memory == null ? (off ? '0' : '—') : gb(st.memory)} ГБ
           </span>

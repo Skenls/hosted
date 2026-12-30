@@ -24,6 +24,7 @@ export type Config = {
   cpu: number
   ram: number
   mods: Mod[]
+  commands?: string[]
   settings: Record<string, string | number | boolean>
 }
 export type Server = Config & {
@@ -37,6 +38,7 @@ export type Server = Config & {
 export type Point = { x: number; y: number }
 export type Layout = { positions?: Record<string, Point>; widgets?: string[] }
 export type Space = {
+  fleet?: FleetItem[]
   nodes?: NodeInfo[]
   versions?: { releases: string[]; recommended: string[] }
   billing?: boolean
@@ -128,7 +130,7 @@ export async function api<T = unknown>(path: string, data?: unknown): Promise<T>
           body: data instanceof File ? data : JSON.stringify(data),
         },
   )
-  const body = await res.json().catch(() => ({ error: 'Панель не получила ответ API' }))
+  const body = await res.json().catch(() => ({ error: 'Панель не ответила' }))
   if (!res.ok || body.error) throw new Error(body.error || 'Ошибка сервера')
   return body
 }
@@ -140,7 +142,22 @@ export type NodeInfo = {
   id: number
   url: string
   enabled: boolean
-  capacity?: { cpu: number; ram: number; load: number }
+  capacity?: {
+    cpu: number
+    ram: number
+    load: number
+    cores: number
+    memory: number
+    usage: number
+    reserved: number
+  }
 }
 export const money = (cents = 0) => '$' + (cents / 100).toFixed(2)
 export const rate = (c: Config) => 375 * c.cpu + Math.round(187.5 * c.ram)
+export type FleetItem = Pick<Server, 'id' | 'name' | 'cover' | 'node' | 'ram' | 'cpu' | 'stats'> & {
+  owner: string
+  phase?: 'queued' | 'copy' | 'cleanup' | 'rollback' | 'failed'
+  error?: string
+  source?: number
+  target?: number
+}

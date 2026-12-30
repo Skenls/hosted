@@ -89,16 +89,20 @@ try {
   const { id } = await post('servers', save)
   assert.equal((await post('workspace')).users[0].balance, 1700)
   config.loader = 'Fabric'
+  await post('servers', { id, ...save }, 400)
+  config.loader = 'Paper'
+  config.name = 'edited'
   await post('servers', { id, ...save })
-  assert.equal((await post('workspace')).users[0].balance, 200)
+  assert.equal((await post('workspace')).users[0].balance, 1700)
   await post('servers/' + id + '/start', { eula: true })
+  assert.equal((await post('workspace')).users[0].balance, 1700)
   assert(!existsSync(busy + '/running'))
   assert(existsSync(worker + '/running') && !existsSync(panel + '/running'))
   assert(readFileSync(worker + '/arguments', 'utf8').includes('ACCEPTS_TRANSFERS=true'))
   db.exec('UPDATE placement SET tick=unixepoch()-12')
   await post('servers/' + id + '/stop', {})
   const after = await post('workspace')
-  assert(after.users[0].balance <= 190 && after.users[0].balance >= 188)
+  assert(after.users[0].balance <= 1690 && after.users[0].balance >= 1688)
   assert.equal(after.servers[0].node, 2)
   await post('servers/' + id + '/start', { eula: true })
   db.exec('UPDATE wallets SET cents=1;UPDATE placement SET tick=unixepoch()-12')

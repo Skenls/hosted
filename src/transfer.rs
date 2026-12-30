@@ -157,7 +157,7 @@ async fn listen(listener: TcpListener, host: String, port: u16, mut info: Arc<Ve
 }
 pub async fn open(a: &App, id: i64, host: String) -> bool {
     let port = (25564 + id) as u16;
-    let bind = env::var("TRANSFER_BIND").unwrap_or("0.0.0.0".into());
+    let bind = env::var("TRANSFER_BIND").unwrap_or_default();
     if bind.is_empty() {
         return false;
     }

@@ -23,6 +23,7 @@ import {
 import '@fontsource-variable/tiktok-sans'
 import './style.css'
 import { Desktop, Face, initial, widgets, Status } from './Desktop'
+import { Fleet } from './Fleet'
 import { Editor } from './Editor'
 import {
   api,
@@ -37,6 +38,16 @@ import {
 } from './model'
 
 function App() {
+  const [serversPage, page] = useState(location.hash === '#servers')
+  useEffect(() => {
+    function navigate() {
+      page(location.hash === '#servers')
+      open()
+      window.scrollTo(0, 0)
+    }
+    window.addEventListener('hashchange', navigate)
+    return () => window.removeEventListener('hashchange', navigate)
+  }, [])
   const [space, set] = useState<Space>(local),
     [setup, first] = useState(false),
     [offline, down] = useState(false)
@@ -64,6 +75,10 @@ function App() {
     server?.port
   const active = server && ['starting', 'on'].includes(server.stats.state)
   function open(p = '', s?: Server, u?: User) {
+    if (p === 'Игровые узлы' || p === 'Серверы') {
+      location.hash = 'servers'
+      p = ''
+    }
     warn('')
     show(p)
     choose(s?.id)
@@ -96,9 +111,9 @@ function App() {
         .catch(() => down(true))
         .finally(() => ready(true))
     load()
-    const t = setInterval(load, 12000)
+    const t = setInterval(load, serversPage && me.admin ? 4000 : 12000)
     return () => clearInterval(t)
-  }, [space.owner])
+  }, [space.owner, serversPage])
   useEffect(() => {
     if (panel) {
       dialog.current?.showModal()
@@ -201,7 +216,12 @@ function App() {
     { name: 'Рабочий стол', icon: LayoutDashboard },
     { name: 'Ядра', icon: Box },
     { name: 'Моды', icon: Puzzle },
-    ...(me.admin ? [{ name: 'Пользователи', icon: Users }] : []),
+    ...(me.admin
+      ? [
+          { name: 'Пользователи', icon: Users },
+          { name: 'Серверы', icon: Network },
+        ]
+      : []),
   ]
   const add = () => open('Создать ядро')
   if (!loaded) return <main aria-busy="true">Открываем пространство…</main>
@@ -213,6 +233,7 @@ function App() {
             className="brand"
             onClick={() => {
               open()
+              location.hash = ''
               window.scrollTo(0, 0)
             }}
           >
@@ -223,8 +244,16 @@ function App() {
             {nav.map(({ name, icon: Icon }, i) => (
               <button
                 key={name}
-                onClick={() => open(i ? name : '')}
-                className={(!panel && !i) || panel === name ? 'current' : ''}
+                aria-label={name}
+                onClick={() => {
+                  if (!i) location.hash = ''
+                  open(i ? name : '')
+                }}
+                className={
+                  (!panel && (serversPage && me.admin ? name === 'Серверы' : !i)) || panel === name
+                    ? 'current'
+                    : ''
+                }
               >
                 <Icon />
                 {name}
@@ -258,40 +287,49 @@ function App() {
           </div>
         </div>
       </header>
-      <main>
-        <div className="tools">
-          <h1>
-            {space.me === space.owner ? (
-              'Моё пространство'
-            ) : (
-              <button onClick={() => run(async () => {}, space.me)}>
-                <ArrowLeft />
-                {owner.login}
-              </button>
-            )}
-          </h1>
-          <div>
-            <button onClick={() => open('Виджеты')}>
-              <Grid2x2Plus />
-              Виджеты
-            </button>
-            <button className="primary" onClick={add}>
-              <Plus />
-              Создать ядро
-            </button>
-          </div>
-        </div>
-        {offline && !guest && <p role="alert">Нет связи с панелью. Показаны последние данные.</p>}
-        <Desktop
-          key={space.owner}
+      {serversPage && me.admin ? (
+        <Fleet
           space={space}
-          add={add}
-          save={layout}
-          power={power}
-          menu={menu}
-          open={(s) => edit(s)}
+          offline={offline}
+          refresh={() => refresh(space.owner)}
+          connect={() => open('Подключить узел')}
         />
-      </main>
+      ) : (
+        <main>
+          <div className="tools">
+            <h1>
+              {space.me === space.owner ? (
+                'Моё пространство'
+              ) : (
+                <button onClick={() => run(async () => {}, space.me)}>
+                  <ArrowLeft />
+                  {owner.login}
+                </button>
+              )}
+            </h1>
+            <div>
+              <button onClick={() => open('Виджеты')}>
+                <Grid2x2Plus />
+                Виджеты
+              </button>
+              <button className="primary" onClick={add}>
+                <Plus />
+                Создать ядро
+              </button>
+            </div>
+          </div>
+          {offline && !guest && <p role="alert">Нет связи с панелью. Показаны последние данные.</p>}
+          <Desktop
+            key={space.owner}
+            space={space}
+            add={add}
+            save={layout}
+            power={power}
+            menu={menu}
+            open={(s) => edit(s)}
+          />
+        </main>
+      )}
       <dialog
         ref={dialog}
         aria-labelledby="modalTitle"
@@ -389,7 +427,7 @@ function App() {
                       {server.loader} {server.version}
                     </b>
                     <small>
-                      {server.cpu} CPU / {server.ram} ГБ Java
+                      {server.cpu} CPU / {server.ram} ГБ
                     </small>
                   </div>
                   {server.direct && server.stats.transfer && (
@@ -419,10 +457,7 @@ function App() {
                     {active ? 'Остановить' : 'Запустить'}
                   </button>
                   {server.stats.state === 'error' && (
-                    <p>
-                      Контейнер завершился с ошибкой. Попросите администратора проверить журнал hosted-mc-
-                      {server.id}.
-                    </p>
+                    <p>Ядро остановилось с ошибкой. Попросите администратора проверить журнал запуска.</p>
                   )}
                   {active && !guest && (
                     <p>
@@ -438,11 +473,7 @@ function App() {
                     <Puzzle />
                     Моды ({server.mods.length})
                   </button>
-                  <button
-                    className="line danger"
-                    disabled={active && !guest}
-                    onClick={() => open('Удалить ядро', server)}
-                  >
+                  <button className="line danger" onClick={() => open('Удалить ядро', server)}>
                     <Trash2 />
                     Удалить ядро
                   </button>
@@ -461,7 +492,7 @@ function App() {
                   {panel === 'Запустить ядро' && space.billing && (
                     <p>
                       {money(rate(server))}/ч · Баланс {owner.login} {money(owner.balance)}. Время считается с
-                      запуска контейнера.
+                      запуска ядра. Повторной платы за создание нет.
                     </p>
                   )}
                   {guest ? (
@@ -482,7 +513,7 @@ function App() {
                   ) : (
                     <p>
                       {panel === 'Удалить ядро'
-                        ? 'Сборка исчезнет из панели. Мир останется в томе Docker.'
+                        ? 'Ядро остановится. Все его миры и настройки будут удалены без возможности восстановления.'
                         : 'Игроки отключатся. Мир сохранится.'}
                     </p>
                   )}
@@ -575,33 +606,8 @@ function App() {
                   </p>
                 </>
               )}
-              {panel === 'Игровые узлы' && me.admin && (
+              {panel === 'Подключить узел' && me.admin && (
                 <>
-                  <p>
-                    Новые миры попадут на наименее загруженный доступный узел. Существующие миры останутся на
-                    своём узле.
-                  </p>
-                  {space.nodes?.map((n) => (
-                    <div className="entry" key={n.id}>
-                      <div>
-                        <b>{n.url || 'Сервер панели'}</b>
-                        <small>
-                          {!n.enabled
-                            ? 'Запуск отключён'
-                            : n.capacity
-                              ? 'Свободно ' + n.capacity.cpu + ' CPU · ' + n.capacity.ram + ' ГБ Java'
-                              : 'Нет связи'}
-                        </small>
-                      </div>
-                      <button
-                        disabled={busy}
-                        onClick={() => run(() => api('nodes', { id: n.id, enabled: !n.enabled }))}
-                      >
-                        {n.enabled ? 'Отключить' : 'Включить'}
-                      </button>
-                    </div>
-                  ))}
-                  <h3>Подключить узел</h3>
                   <form
                     onSubmit={(e) => {
                       e.preventDefault()
@@ -685,7 +691,7 @@ function App() {
                   {panel === 'Войти' && (
                     <p>
                       {offline
-                        ? 'API недоступен. Проверьте запуск панели.'
+                        ? 'Нет связи с панелью. Повторите попытку.'
                         : setup
                           ? 'Это первый вход в hosteD. Создайте учётную запись для управления сервером.'
                           : 'Войдите или создайте аккаунт. Демо останется в этом браузере.'}

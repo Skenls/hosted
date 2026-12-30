@@ -43,8 +43,59 @@ try {
 
   await click('Пользователи')
   await click('Игровые узлы')
-  await modal.getByText('Сервер панели').waitFor()
+  await page.getByRole('heading', { name: 'Сервер панели' }).waitFor()
+  for (const width of [1440, 820, 375]) {
+    await page.setViewportSize({ width, height: 844 })
+    await page.waitForTimeout(200)
+    await page.screenshot({ path: '.cache/fleet-' + width + '.png' })
+    assert(await page.locator('nav').evaluate((el) => el.scrollWidth <= el.clientWidth))
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+  }
+  await page.setViewportSize({ width: 1344, height: 900 })
+  await click('Подключить узел')
+  await modal.getByLabel('Ключ узла').waitFor()
   await page.keyboard.press('Escape')
+  const moves = []
+  await page.route('**/api/workspace*', async (route) => {
+    const data = await (await route.fetch()).json()
+    data.nodes.push({ ...data.nodes[0], id: 5, url: 'https://example.test' })
+    data.fleet = [
+      {
+        id: 14,
+        name: 'Летняя долина',
+        owner: 'alex',
+        node: 0,
+        ram: 2,
+        cpu: 1,
+        cover: 0,
+        stats: { state: 'on', players: 2, memory: 700, cpu: 36 },
+      },
+    ]
+    await route.fulfill({ json: data })
+  })
+  await page.route('**/api/migrate', (route) => {
+    moves.push(route.request().postDataJSON())
+    return route.fulfill({ json: { ok: true } })
+  })
+  await page.reload()
+  for (const action of ['Перенести', 'Перенести все']) {
+    await click(action)
+    if (action === 'Перенести') {
+      await page.setViewportSize({ width: 375, height: 844 })
+      await page.screenshot({ path: '.cache/fleet-move.png', fullPage: true })
+      assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+    }
+    await click('Начать перенос')
+    await page.locator('.move').waitFor({ state: 'hidden' })
+  }
+  assert.deepEqual(moves, [
+    { id: 14, source: 0, target: 5 },
+    { source: 0, target: 5 },
+  ])
+  await page.unroute('**/api/workspace*')
+  await page.unroute('**/api/migrate')
+  await page.setViewportSize({ width: 1344, height: 900 })
+  await click('Рабочий стол')
   await click('Пользователи')
   await click('Добавить пользователя')
   await login('test314')
@@ -69,6 +120,9 @@ try {
   await modal.getByText(/Без проверки аккаунта/).waitFor()
   await click('Мир', modal)
   await page.getByLabel('Сид мира').fill('432101')
+  await click('Разрешённые команды', modal)
+  await page.getByRole('checkbox', { name: /^\/tp/ }).check()
+  await page.screenshot({ path: '.cache/commands.png' })
   await click('Моды', modal)
   assert.equal(await page.locator('input[type=file]').count(), 1)
   mkdirSync(cwd + '/META-INF')
@@ -86,12 +140,16 @@ try {
   assert.equal(await page.getByText('Пользователи').count(), 0)
   await page.getByText('Лесной берег').click()
   await click('Мир', modal)
-  assert.equal(await page.getByLabel('Сид мира').inputValue(), '432101')
+  assert.equal(await page.getByLabel('Сид мира').count(), 0)
+  await click('Сборка', modal)
+  assert.equal(await page.getByLabel('Версия Minecraft').count(), 0)
+  await click('Разрешённые команды', modal)
+  assert(await page.getByRole('checkbox', { name: /^\/tp/ }).isChecked())
   await click('Моды', modal)
   assert.equal(await page.locator('input[type=file]').count(), 0)
   await modal.getByText('fixture.jar').waitFor()
   await click('CurseForge', modal)
-  await page.getByText(/CURSEFORGE_API_KEY/).waitFor()
+  await page.getByText(/ещё не подключил CurseForge/).waitFor()
   await page.keyboard.press('Escape')
   await click('Запустить Лесной берег')
   assert(!(await page.locator('input[required]').isChecked()))

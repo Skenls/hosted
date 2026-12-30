@@ -19,6 +19,7 @@ mod billing;
 mod catalog;
 mod cluster;
 mod game;
+mod migration;
 mod transfer;
 
 struct App {
@@ -172,6 +173,13 @@ async fn login(
     if c.login.len() > 32 || c.password.len() > 128 {
         return Err(bad("Слишком длинные данные"));
     }
+    static LOGINS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let _slot = LOGINS.try_acquire().map_err(|_| {
+        Error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Повторите вход через несколько секунд".into(),
+        )
+    })?;
     if mode == "register" {
         let cnt: i64 = redis.incr("hosted:register", 1).await?;
         if cnt == 1 {
@@ -194,6 +202,12 @@ async fn login(
             return Err(denied());
         }
     } else if mode == "setup" {
+        if sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM users)")
+            .fetch_one(&a.db)
+            .await?
+        {
+            return Err(denied());
+        }
         let pass = hash(&c).await?;
         if sqlx::query("INSERT INTO users(login,password,admin) SELECT ?,?,1 WHERE NOT EXISTS(SELECT 1 FROM users)").bind(&c.login).bind(pass).execute(&a.db).await?.rows_affected()==0{return Err(denied())}
     } else if mode != "login" {
@@ -317,6 +331,11 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
     let nodes = cluster::list(&a, me.admin).await?;
     let pending = billing::pending(&a, me.id).await?;
     let versions = a.versions.lock().await.clone();
+    let fleet = if me.admin {
+        cluster::fleet(&a).await?
+    } else {
+        Vec::new()
+    };
     let metrics = a.metrics.lock().await;
     let items: Vec<_> = servers
         .into_iter()
@@ -338,7 +357,7 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
         })
         .collect();
     Ok(Json(
-        json!({"nodes":nodes,"versions":versions,"billing":billing::enabled(),"bank":billing::configured(),"pending":pending,"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
+        json!({"fleet":fleet,"nodes":nodes,"versions":versions,"billing":billing::enabled(),"bank":billing::configured(),"pending":pending,"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
     ))
 }
 #[derive(Serialize, Deserialize)]
@@ -386,10 +405,22 @@ async fn layout(
     ok()
 }
 
+async fn admin_upload(
+    State(a): State<Shared>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<Response> {
+    if !auth(&a, req.headers()).await?.admin {
+        return Err(denied());
+    }
+    Ok(next.run(req).await)
+}
+
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all("data").await?;
-    if let Ok(key) = env::var("WORKER_KEY") {
+    if env::var_os("WORKER_KEY").is_some() || env::var("HOSTED_ROLE").as_deref() == Ok("worker") {
+        let key = env::var("WORKER_KEY")?;
         let addr = env::var("BIND").unwrap_or("127.0.0.1:8081".into());
         axum::serve(
             tokio::net::TcpListener::bind(addr).await?,
@@ -416,7 +447,6 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .user_agent("hosteD/0.1 (Minecraft server manager)")
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(20))
-        .read_timeout(Duration::from_secs(60))
         .timeout(Duration::from_secs(120))
         .build()?;
     let a = Arc::new(App {
@@ -441,6 +471,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(billing::poll(a.clone()));
     let _ = cluster::refresh(&a).await;
     game::poll(&a).await;
+    tokio::spawn(migration::poll(a.clone()));
     let watcher = a.clone();
     tokio::spawn(async move {
         loop {
@@ -451,32 +482,37 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     });
     let app = Router::new()
+        .fallback_service(ServeDir::new("web/dist"))
         .route("/api/workspace", get(workspace))
         .route("/api/auth/{mode}", post(login))
         .route("/api/users", post(users))
+        .route("/api/migrate",post(migration::enqueue))
         .route("/api/nodes", post(cluster::manage))
         .route("/api/deposit", post(billing::deposit))
         .route("/api/layout/{id}", post(layout))
         .route("/api/search", get(catalog::search))
         .route(
             "/api/upload/{id}",
-            post(catalog::upload).layer(DefaultBodyLimit::max(catalog::LIMIT)),
+            post(catalog::upload).layer(DefaultBodyLimit::max(catalog::LIMIT))
+                .layer(axum::middleware::from_fn_with_state(a.clone(),admin_upload)),
         )
         .route("/api/servers", post(game::save))
         .route("/api/servers/{id}/{action}", post(game::control))
         .layer(axum::middleware::from_fn(
             |req: axum::extract::Request, next: axum::middleware::Next| async move {
-                if req.method() != "GET" && !req.headers().get("x-hosted").is_some_and(|h| h == "1")
+                if !matches!(req.method().as_str(),"GET"|"HEAD") && !req.headers().get("x-hosted").is_some_and(|h| h == "1")
                 {
                     return denied().into_response();
                 }
                 let mut r = next.run(req).await;
-                r.headers_mut()
-                    .insert("cache-control", "no-store".parse().unwrap());
+                let headers=r.headers_mut();
+                headers.insert("cache-control", "no-store".parse().unwrap());
+                headers.insert("x-content-type-options","nosniff".parse().unwrap());
+                headers.insert("referrer-policy","no-referrer".parse().unwrap());
+                headers.insert("content-security-policy","default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'".parse().unwrap());
                 r
             },
         ))
-        .fallback_service(ServeDir::new("web/dist"))
         .with_state(a);
     let addr = env::var("BIND").unwrap_or("127.0.0.1:8080".into());
     let socket = tokio::net::TcpListener::bind(&addr).await?;

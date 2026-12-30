@@ -110,6 +110,16 @@ try {
   await call('servers', user, { config: { ...config, version: '25w12a' }, owner: uid }, 400)
   const { id } = await call('servers', user, payload)
   await call('servers', admin, { ...payload, id })
+  for (const change of [
+    { loader: 'Paper' },
+    { version: '1.20.1' },
+    { settings: { ...config.settings, SEED: 'new' } },
+    { commands: ['op'] },
+  ]) {
+    await call('servers', user, { ...payload, id, config: { ...config, ...change } }, 400)
+  }
+  await call('migrate', user, { source: 0, target: 1, id }, 403)
+  await call('servers/' + id + '/delete', registered, {}, 403)
   await call('servers/' + id + '/start', user, {}, 400)
   await call('upload/' + id + '?title=test.jar', user, Buffer.from('test'), 403)
   await call('upload/' + id + '?title=test.jar', admin, Buffer.from('test'), 400)

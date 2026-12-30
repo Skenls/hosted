@@ -6,7 +6,8 @@ services:
     environment:
       BIND: 127.0.0.1:8080
       REDIS_URL: redis://127.0.0.1:6381
-      TRANSFER_BIND: 0.0.0.0
+      TRANSFER_BIND: ${TRANSFER_BIND:-0.0.0.0}
+      SECURE_COOKIE: "true"
   redis:
     ports:
       - "127.0.0.1:6381:6379"
