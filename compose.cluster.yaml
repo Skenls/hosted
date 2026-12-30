@@ -1,0 +1,12 @@
+# Linux host networking lets the panel bind a TCP port only while a world is online.
+services:
+  panel:
+    network_mode: host
+    ports: !reset []
+    environment:
+      BIND: 127.0.0.1:8080
+      REDIS_URL: redis://127.0.0.1:6381
+      TRANSFER_BIND: 0.0.0.0
+  redis:
+    ports:
+      - "127.0.0.1:6381:6379"

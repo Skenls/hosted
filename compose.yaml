@@ -10,6 +10,9 @@ services:
       CURSEFORGE_API_KEY: ${CURSEFORGE_API_KEY:-}
       GAME_BIND: ${GAME_BIND:-127.0.0.1}
       SECURE_COOKIE: ${SECURE_COOKIE:-false}
+      LARP_KEY: ${LARP_KEY:-}
+      TRANSFER_BIND: ""
+      BILLING: ${BILLING:-auto}
     volumes:
       - ./data:/panel/data
       - /var/run/docker.sock:/var/run/docker.sock

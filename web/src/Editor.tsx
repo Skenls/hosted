@@ -13,7 +13,8 @@ import {
   Trees,
   Snowflake,
 } from 'lucide-react'
-import { api, blank, recommended, type Config, type Mod, type Server } from './model'
+import releases from '../releases.json'
+import { api, type Space, money, rate, blank, recommended, type Config, type Mod, type Server } from './model'
 import schema from '../settings.json'
 
 function Catalog({
@@ -42,7 +43,7 @@ function Catalog({
           ? recommended.filter(
               (m) =>
                 c.loader === 'Fabric' &&
-                c.version === '1.21.1' &&
+                releases.recommended.includes(c.version) &&
                 m.title.toLowerCase().includes(q.toLowerCase()),
             )
           : await api<Mod[]>(
@@ -61,7 +62,8 @@ function Catalog({
       clearTimeout(timer)
     }
   }, [q, source, c.version, c.loader])
-  if (c.loader === 'Paper') return <p>Для модов выберите Fabric, Forge или NeoForge в разделе «Сборка».</p>
+  if (['Paper', 'Vanilla'].includes(c.loader))
+    return <p>Для модов выберите Fabric, Forge или NeoForge в разделе «Сборка».</p>
   return (
     <>
       <div className="row">
@@ -143,6 +145,7 @@ function Catalog({
   )
 }
 type Props = {
+  space: Space
   server?: Server
   admin: boolean
   guest: boolean
@@ -151,20 +154,35 @@ type Props = {
   busy: boolean
   submit: (c: Config, file?: File) => void
 }
-export function Editor({ server, admin, guest, curse, mods, busy, submit }: Props) {
+export function Editor({ space, server, admin, guest, curse, mods, busy, submit }: Props) {
   const [c, set] = useState<Config>(server || blank),
     [tab, show] = useState(mods ? 'Моды' : 'Сборка')
   const [file, pick] = useState<File>(),
     [warning, warn] = useState('')
   const patch = (p: Partial<Config>) => set({ ...c, ...p })
-  const preset =
-    c.loader === 'Paper'
-      ? 0
-      : c.loader === 'Fabric' &&
-          c.version === '1.21.1' &&
-          recommended.every((m) => c.mods.some((x) => x.key === m.key))
-        ? 2
-        : 1
+  const versions = space.versions || releases
+  const canRecommend = versions.recommended.includes(c.version)
+  const preset = ['Paper', 'Vanilla'].includes(c.loader)
+    ? 0
+    : c.loader === 'Fabric' &&
+        canRecommend &&
+        c.mods.length === 3 &&
+        recommended.every((m) => c.mods.some((x) => x.key === m.key && x.source === m.source))
+      ? 2
+      : 1
+  const nodes = (space.nodes || [])
+    .filter((n) => n.enabled && (server?.node == null || n.id === server.node))
+    .flatMap((n) => (n.capacity ? [n.capacity] : []))
+    .filter((n) => n.cpu && n.ram)
+  const maxCpu = guest ? 4 : Math.max(0, ...nodes.map((n) => n.cpu))
+  const maxRam = guest ? 8 : Math.max(0, ...nodes.filter((n) => n.cpu >= c.cpu).map((n) => n.ram))
+  const fits = c.cpu <= maxCpu && c.ram <= maxRam
+  const charge = Math.max(0, [1000, 2500, 700][file ? 1 : preset] - (server?.tier || 0))
+  function supportsNeo(version: string) {
+    const [major, minor, patchVersion] = version.split('.').map(Number)
+    return major > 1 || minor > 20 || (minor === 20 && patchVersion >= 2)
+  }
+  const neo = supportsNeo(c.version)
   const group = schema[tab as keyof typeof schema]
   function engine(p: Partial<Config>) {
     if (
@@ -231,7 +249,7 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
             </div>
             <h3>Ядро</h3>
             <div className="presets">
-              {[Box, Layers, Boxes].map((Icon, i) => (
+              {[Box, Layers, Boxes].slice(0, canRecommend ? 3 : 2).map((Icon, i) => (
                 <button
                   className={preset === i ? 'chosen' : ''}
                   key={i}
@@ -239,47 +257,55 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
                     if (i !== preset)
                       engine(
                         i === 2
-                          ? { loader: 'Fabric', version: '1.21.1', mods: recommended }
+                          ? { loader: 'Fabric', mods: recommended }
                           : { loader: i ? 'Fabric' : 'Paper' },
                       )
                   }}
                 >
                   <Icon />
                   {['Лёгкое', 'Модовое', 'Рекомендуемое'][i]}
-                  <small>{['Paper без модов', 'Свой набор модов', 'Fabric + 3 мода'][i]}</small>
+                  <small>{['Без модов', 'Свой набор модов', 'Fabric + 3 мода'][i]}</small>
                 </button>
               ))}
             </div>
             {preset === 2 && (
               <p>
-                Fabric API, Lithium и FerriteCore для Minecraft 1.21.1. Список можно изменить во вкладке
+                Fabric API, Lithium и FerriteCore для Minecraft {c.version}. Список можно изменить во вкладке
                 «Моды».
               </p>
             )}
             <div className="formgrid">
               <label>
                 Версия Minecraft
-                <select value={c.version} onChange={(e) => engine({ version: e.target.value })}>
-                  {['1.21.4', '1.21.1', '1.20.4', '1.20.1']
-                    .filter((v) => v !== '1.20.1' || c.loader !== 'NeoForge')
-                    .map((v) => (
-                      <option key={v}>{v}</option>
-                    ))}
+                <select
+                  value={c.version}
+                  onChange={(e) => {
+                    const version = e.target.value
+                    engine({
+                      version,
+                      loader:
+                        c.loader === 'NeoForge' && !supportsNeo(version)
+                          ? 'Fabric'
+                          : c.loader === 'Paper' && /^1\.([0-7])($|\.)/.test(version)
+                            ? 'Vanilla'
+                            : c.loader,
+                      mods: preset === 2 && versions.recommended.includes(version) ? recommended : [],
+                    })
+                  }}
+                >
+                  {versions.releases.map((v) => (
+                    <option key={v}>{v}</option>
+                  ))}
                 </select>
               </label>
               <label>
                 Загрузчик
-                <select
-                  disabled={!preset}
-                  value={c.loader}
-                  onChange={(e) => engine({ loader: e.target.value })}
-                >
-                  {(preset
-                    ? ['Fabric', 'Forge', ...(c.version === '1.20.1' ? [] : ['NeoForge'])]
-                    : ['Paper']
-                  ).map((l) => (
-                    <option key={l}>{l}</option>
-                  ))}
+                <select value={c.loader} onChange={(e) => engine({ loader: e.target.value })}>
+                  {(preset ? ['Fabric', 'Forge', ...(neo ? ['NeoForge'] : [])] : ['Paper', 'Vanilla']).map(
+                    (l) => (
+                      <option key={l}>{l}</option>
+                    ),
+                  )}
                 </select>
               </label>
               {(['ram', 'cpu'] as const).map((k) => (
@@ -294,13 +320,33 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
                   <input
                     type="range"
                     min="1"
-                    max={k === 'ram' ? 8 : 4}
+                    max={Math.max(1, k === 'ram' ? maxRam : maxCpu)}
                     value={c[k]}
-                    onChange={(e) => patch({ [k]: +e.target.value })}
+                    onChange={(e) => {
+                      const value = +e.target.value
+                      patch(
+                        k === 'cpu' && !guest
+                          ? {
+                              cpu: value,
+                              ram: Math.min(
+                                c.ram,
+                                Math.max(1, ...nodes.filter((n) => n.cpu >= value).map((n) => n.ram)),
+                              ),
+                            }
+                          : { [k]: value },
+                      )
+                    }}
                   />
                 </label>
               ))}
             </div>
+            {!fits && (
+              <p role="alert">
+                {maxCpu
+                  ? 'Уменьшите CPU или память. Выбранные ресурсы сейчас недоступны.'
+                  : 'Нет свободных игровых узлов.'}
+              </p>
+            )}
             {server && (c.loader !== server.loader || c.version !== server.version) && (
               <p>
                 Другая версия или загрузчик откроет отдельный мир. Чтобы вернуться к прежнему, выберите
@@ -313,7 +359,7 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
           </>
         ) : tab === 'Моды' ? (
           <>
-            {admin && c.loader !== 'Paper' && (
+            {admin && preset !== 0 && (
               <label className="file">
                 <Upload />
                 {file?.name || 'Добавить JAR с компьютера'}
@@ -358,6 +404,12 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
               </>
             )}
             <div className="formgrid">
+              {tab === 'Сервер' && c.settings.ONLINE_MODE === false && (
+                <p className="risk">
+                  Без проверки аккаунта можно войти под чужим ником, в том числе под ником оператора. UUID и
+                  инвентарь игрока могут измениться. Проверка защищённого профиля отключится.
+                </p>
+              )}
               {Object.entries(group).map(([k, spec]) => {
                 const [label, def, option, max] = spec as [
                     string,
@@ -372,7 +424,14 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
                   return (
                     <label className="toggle" key={k}>
                       {label}
-                      <input type="checkbox" checked={!!v} onChange={(e) => update(e.target.checked)} />
+                      <input
+                        type="checkbox"
+                        disabled={k === 'ENFORCE_SECURE_PROFILE' && c.settings.ONLINE_MODE === false}
+                        checked={
+                          k === 'ENFORCE_SECURE_PROFILE' && c.settings.ONLINE_MODE === false ? false : !!v
+                        }
+                        onChange={(e) => update(e.target.checked)}
+                      />
                     </label>
                   )
                 if (typeof option === 'object')
@@ -417,9 +476,16 @@ export function Editor({ server, admin, guest, curse, mods, busy, submit }: Prop
       </div>
       <div className="footer">
         <small>
-          {warning || (guest ? 'Демо сохраняется в этом браузере' : 'Автостоп через 10 минут без игроков')}
+          {warning ||
+            (space.billing
+              ? (charge ? (server ? 'Доплата ' : 'Создание ') + money(charge) + ' · ' : '') +
+                money(rate(c)) +
+                '/ч'
+              : guest
+                ? 'Демо сохраняется в этом браузере'
+                : 'Автостоп через 10 минут без игроков')}
         </small>
-        <button className="primary" disabled={busy} onClick={save}>
+        <button className="primary" disabled={busy || !fits} onClick={save}>
           {busy ? 'Сохраняем…' : server ? 'Сохранить' : 'Создать ядро'}
         </button>
       </div>

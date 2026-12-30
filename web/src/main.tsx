@@ -5,6 +5,8 @@ import {
   LayoutDashboard,
   Grid2x2Plus,
   Users,
+  Network,
+  Wallet,
   Plus,
   X,
   ChevronDown,
@@ -22,7 +24,17 @@ import '@fontsource-variable/tiktok-sans'
 import './style.css'
 import { Desktop, Face, initial, widgets, Status } from './Desktop'
 import { Editor } from './Editor'
-import { api, local, type Config, type Layout, type Server, type Space, type User } from './model'
+import {
+  api,
+  money,
+  rate,
+  local,
+  type Config,
+  type Layout,
+  type Server,
+  type Space,
+  type User,
+} from './model'
 
 function App() {
   const [space, set] = useState<Space>(local),
@@ -42,7 +54,14 @@ function App() {
     me = space.users.find((u) => u.id === space.me)!,
     owner = space.users.find((u) => u.id === space.owner)!
   const server = space.servers.find((s) => s.id === id)
-  const addr = (location.hostname === 'localhost' ? '127.0.0.1' : location.hostname) + ':' + server?.port
+  const addr =
+    (server?.direct && !server.stats.transfer
+      ? server.direct
+      : location.hostname === 'localhost'
+        ? '127.0.0.1'
+        : location.hostname) +
+    ':' +
+    server?.port
   const active = server && ['starting', 'on'].includes(server.stats.state)
   function open(p = '', s?: Server, u?: User) {
     warn('')
@@ -116,7 +135,7 @@ function App() {
     warn('')
     try {
       await task()
-      if (!guest || panel === 'Войти') await refresh(uid)
+      if (!guest || panel === 'Войти' || panel === 'Регистрация') await refresh(uid)
       open()
     } catch (e) {
       warn((e as Error).message)
@@ -172,7 +191,8 @@ function App() {
   function form(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
     const data = Object.fromEntries(new FormData(e.currentTarget))
-    if (panel === 'Войти') run(() => api('auth/' + (setup ? 'setup' : 'login'), data), 0)
+    if (panel === 'Регистрация') run(() => api('auth/register', data), 0)
+    else if (panel === 'Войти') run(() => api('auth/' + (setup ? 'setup' : 'login'), data), 0)
     else run(() => api('users', { ...data, id: editUser?.id, admin: !!data.admin, blocked: !!data.blocked }))
   }
   const isEditor = ['Создать ядро', 'Настройки ядра', 'Настроить моды'].includes(panel)
@@ -221,11 +241,19 @@ function App() {
                 </button>
               </>
             ) : (
-              <button onClick={() => open('Профиль')}>
-                <Face i={me.id % 8} />
-                {me.login}
-                <ChevronDown size={16} />
-              </button>
+              <>
+                {space.billing && (
+                  <button className="wallet" onClick={() => open('Баланс')}>
+                    <Wallet />
+                    {money(me.balance)}
+                  </button>
+                )}
+                <button onClick={() => open('Профиль')}>
+                  <Face i={me.id % 8} />
+                  {me.login}
+                  <ChevronDown size={16} />
+                </button>
+              </>
             )}
           </div>
         </div>
@@ -292,6 +320,7 @@ function App() {
           {error && <div role="alert">{error}</div>}
           {isEditor ? (
             <Editor
+              space={space}
               server={server}
               busy={busy}
               admin={me.admin}
@@ -363,6 +392,11 @@ function App() {
                       {server.cpu} CPU / {server.ram} ГБ Java
                     </small>
                   </div>
+                  {server.direct && server.stats.transfer && (
+                    <small>
+                      Прямой адрес {server.direct}:{server.port}
+                    </small>
+                  )}
                   {!guest && (
                     <button
                       className="line"
@@ -424,6 +458,12 @@ function App() {
                   }}
                 >
                   <h3>{server.name}</h3>
+                  {panel === 'Запустить ядро' && space.billing && (
+                    <p>
+                      {money(rate(server))}/ч · Баланс {owner.login} {money(owner.balance)}. Время считается с
+                      запуска контейнера.
+                    </p>
+                  )}
                   {guest ? (
                     <p>Деморежим меняет только данные в браузере.</p>
                   ) : panel === 'Запустить ядро' ? (
@@ -451,9 +491,151 @@ function App() {
                   </button>
                 </form>
               )}
+              {panel === 'Баланс' && (
+                <>
+                  <div className="credit">
+                    <small>Доступно</small>
+                    <strong>{money(me.balance)}</strong>
+                    <span>1 LARP = $1 · виртуальная валюта</span>
+                  </div>
+                  {!space.billing ? (
+                    <p>Владелец панели отключил оплату. Ядра работают бесплатно.</p>
+                  ) : !space.bank ? (
+                    <p>Магазин LarpBank пока не подключён.</p>
+                  ) : space.pending ? (
+                    <>
+                      <h3>Пополнение на {money(space.pending.cents)}</h3>
+                      {space.pending.url ? (
+                        <a
+                          className="checkout"
+                          href={space.pending.url}
+                          referrerPolicy="no-referrer"
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          Оплатить в LarpBank
+                        </a>
+                      ) : (
+                        <p>Проверяем заказ в банке…</p>
+                      )}
+                      <p>
+                        Подтвердите оплату в банке. Баланс обновится автоматически. Заказ действует 30 минут.
+                      </p>
+                      <p>
+                        <a href="https://larpbank.185-240-121-158.sslip.io/download/LarpBank.apk">
+                          Установить LarpBank
+                        </a>{' '}
+                        или в приложении выберите «Переводы → Оплатить по коду».
+                      </p>
+                    </>
+                  ) : (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault()
+                        const cents = Math.round(Number(new FormData(e.currentTarget).get('amount')) * 100)
+                        wait(true)
+                        warn('')
+                        try {
+                          await api('deposit', { cents })
+                          await refresh(space.owner)
+                        } catch (err) {
+                          warn((err as Error).message)
+                        } finally {
+                          wait(false)
+                        }
+                      }}
+                    >
+                      <label>
+                        Сумма в LARP
+                        <input
+                          name="amount"
+                          type="number"
+                          step="0.01"
+                          min="0.01"
+                          max="9999999.99"
+                          defaultValue="25"
+                          required
+                        />
+                      </label>
+                      <button className="primary full" disabled={busy}>
+                        Создать счёт
+                      </button>
+                    </form>
+                  )}
+                  <h3>Стоимость создания</h3>
+                  {['Лёгкое', 'Модовое', 'Рекомендуемое'].map((title, i) => (
+                    <div className="entry" key={title}>
+                      {title}
+                      <b>{money([1000, 2500, 700][i])}</b>
+                    </div>
+                  ))}
+                  <p>
+                    Работа стоит до $30,00 в час. Тариф зависит от выбранных CPU и памяти. При нулевом балансе
+                    ядра остановятся.
+                  </p>
+                </>
+              )}
+              {panel === 'Игровые узлы' && me.admin && (
+                <>
+                  <p>
+                    Новые миры попадут на наименее загруженный доступный узел. Существующие миры останутся на
+                    своём узле.
+                  </p>
+                  {space.nodes?.map((n) => (
+                    <div className="entry" key={n.id}>
+                      <div>
+                        <b>{n.url || 'Сервер панели'}</b>
+                        <small>
+                          {!n.enabled
+                            ? 'Запуск отключён'
+                            : n.capacity
+                              ? 'Свободно ' + n.capacity.cpu + ' CPU · ' + n.capacity.ram + ' ГБ Java'
+                              : 'Нет связи'}
+                        </small>
+                      </div>
+                      <button
+                        disabled={busy}
+                        onClick={() => run(() => api('nodes', { id: n.id, enabled: !n.enabled }))}
+                      >
+                        {n.enabled ? 'Отключить' : 'Включить'}
+                      </button>
+                    </div>
+                  ))}
+                  <h3>Подключить узел</h3>
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault()
+                      const data = Object.fromEntries(new FormData(e.currentTarget))
+                      run(() => api('nodes', { ...data, enabled: true }))
+                    }}
+                  >
+                    <label>
+                      HTTPS-адрес
+                      <input name="url" type="url" placeholder="https://hosted1.example.org" required />
+                    </label>
+                    <label>
+                      Ключ узла
+                      <input name="key" type="password" autoComplete="off" minLength={32} required />
+                    </label>
+                    <button className="primary full" disabled={busy}>
+                      Проверить и подключить
+                    </button>
+                  </form>
+                </>
+              )}
               {panel === 'Профиль' && (
                 <>
                   <h3>{me.login}</h3>
+                  {me.admin && (
+                    <button className="line" onClick={() => open('Игровые узлы')}>
+                      <Network />
+                      Игровые узлы
+                    </button>
+                  )}
+                  <button className="line" onClick={() => open('Баланс')}>
+                    <Wallet />
+                    Баланс <span>{money(me.balance)}</span>
+                  </button>
                   <p>{me.admin ? 'Системный администратор' : 'Пользователь'}</p>
                   <button
                     className="line"
@@ -466,6 +648,10 @@ function App() {
               )}
               {panel === 'Пользователи' && (
                 <>
+                  <button className="line" onClick={() => open('Игровые узлы')}>
+                    <Network />
+                    Игровые узлы
+                  </button>
                   {space.users.map((u) => (
                     <div key={u.id} className="entry">
                       <button className="identity" disabled={busy} onClick={() => run(async () => {}, u.id)}>
@@ -494,7 +680,7 @@ function App() {
                   </button>
                 </>
               )}
-              {['Войти', 'Новый пользователь', 'Учётная запись'].includes(panel) && (
+              {['Войти', 'Регистрация', 'Новый пользователь', 'Учётная запись'].includes(panel) && (
                 <form onSubmit={form}>
                   {panel === 'Войти' && (
                     <p>
@@ -502,7 +688,7 @@ function App() {
                         ? 'API недоступен. Проверьте запуск панели.'
                         : setup
                           ? 'Это первый вход в hosteD. Создайте учётную запись для управления сервером.'
-                          : 'Доступ выдаёт администратор. Демо останется в этом браузере.'}
+                          : 'Войдите или создайте аккаунт. Демо останется в этом браузере.'}
                     </p>
                   )}
                   <label>
@@ -528,7 +714,7 @@ function App() {
                       placeholder="От 10 символов"
                     />
                   </label>
-                  {panel !== 'Войти' && (
+                  {panel !== 'Войти' && panel !== 'Регистрация' && (
                     <>
                       <label className="toggle">
                         Администратор
@@ -541,8 +727,23 @@ function App() {
                     </>
                   )}
                   <button className="primary full" disabled={busy}>
-                    {panel === 'Войти' ? (setup ? 'Создать и войти' : 'Войти') : 'Сохранить'}
+                    {panel === 'Регистрация'
+                      ? 'Зарегистрироваться'
+                      : panel === 'Войти'
+                        ? setup
+                          ? 'Создать и войти'
+                          : 'Войти'
+                        : 'Сохранить'}
                   </button>
+                  {!setup && ['Войти', 'Регистрация'].includes(panel) && (
+                    <button
+                      className="full"
+                      type="button"
+                      onClick={() => open(panel === 'Войти' ? 'Регистрация' : 'Войти')}
+                    >
+                      {panel === 'Войти' ? 'Создать аккаунт' : 'Уже есть аккаунт'}
+                    </button>
+                  )}
                 </form>
               )}
             </div>

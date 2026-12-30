@@ -12,3 +12,33 @@ CREATE TABLE IF NOT EXISTS servers(
  owner INTEGER NOT NULL REFERENCES users(id),
  config TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS nodes(
+ id INTEGER PRIMARY KEY,
+ url TEXT UNIQUE NOT NULL,
+ secret TEXT NOT NULL,
+ enabled INTEGER NOT NULL DEFAULT 1
+);
+INSERT OR IGNORE INTO nodes(id,url,secret) VALUES(0,'','');
+CREATE TABLE IF NOT EXISTS placement(
+ server INTEGER PRIMARY KEY REFERENCES servers(id) ON DELETE CASCADE,
+ node INTEGER REFERENCES nodes(id),
+ tier INTEGER NOT NULL DEFAULT 2500,
+ generation INTEGER NOT NULL DEFAULT 0,
+ tick INTEGER
+);
+-- Existing worlds live on the Docker host of the original panel.
+INSERT OR IGNORE INTO placement(server,node) SELECT id,0 FROM servers;
+CREATE TABLE IF NOT EXISTS wallets(
+ owner INTEGER PRIMARY KEY REFERENCES users(id),
+ cents INTEGER NOT NULL DEFAULT 0 CHECK(cents>=0),
+ remainder INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS orders(
+ ref TEXT PRIMARY KEY,
+ owner INTEGER NOT NULL REFERENCES users(id),
+ cents INTEGER NOT NULL,
+ oid TEXT UNIQUE,
+ receipt INTEGER UNIQUE,
+ status TEXT NOT NULL DEFAULT 'pending',
+ checked INTEGER NOT NULL DEFAULT 0
+);

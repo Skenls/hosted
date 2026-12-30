@@ -15,14 +15,20 @@ use std::{collections::HashMap, env, sync::Arc, time::Duration};
 use tokio::{fs, sync::Mutex};
 use tower_http::services::ServeDir;
 use uuid::Uuid;
+mod billing;
 mod catalog;
+mod cluster;
 mod game;
+mod transfer;
 
 struct App {
     db: SqlitePool,
     sessions: ConnectionManager,
     http: reqwest::Client,
     lock: Mutex<()>,
+    versions: Mutex<V>,
+    listeners: transfer::Listeners,
+    caps: Mutex<HashMap<i64, cluster::Capacity>>,
     metrics: Mutex<HashMap<i64, V>>,
 }
 type Shared = Arc<App>;
@@ -166,7 +172,28 @@ async fn login(
     if c.login.len() > 32 || c.password.len() > 128 {
         return Err(bad("Слишком длинные данные"));
     }
-    if mode == "setup" {
+    if mode == "register" {
+        let cnt: i64 = redis.incr("hosted:register", 1).await?;
+        if cnt == 1 {
+            let _: bool = redis.expire("hosted:register", 60).await?;
+        }
+        if cnt > 30 {
+            return Err(bad("Повторите через минуту"));
+        }
+        let pass = hash(&c).await?;
+        if sqlx::query(
+            "INSERT INTO users(login,password) SELECT ?,? WHERE EXISTS(SELECT 1 FROM users)",
+        )
+        .bind(&c.login)
+        .bind(pass)
+        .execute(&a.db)
+        .await?
+        .rows_affected()
+            == 0
+        {
+            return Err(denied());
+        }
+    } else if mode == "setup" {
         let pass = hash(&c).await?;
         if sqlx::query("INSERT INTO users(login,password,admin) SELECT ?,?,1 WHERE NOT EXISTS(SELECT 1 FROM users)").bind(&c.login).bind(pass).execute(&a.db).await?.rows_affected()==0{return Err(denied())}
     } else if mode != "login" {
@@ -275,31 +302,43 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
     };
     let owner = q.owner.unwrap_or(me.id);
     me.access(owner)?;
-    let rows=sqlx::query("SELECT id,login,admin,blocked,layout,(SELECT count(*) FROM servers WHERE owner=users.id) FROM users WHERE id=? OR ? ORDER BY id").bind(me.id).bind(me.admin).fetch_all(&a.db).await?;
+    let rows=sqlx::query("SELECT id,login,admin,blocked,layout,(SELECT count(*) FROM servers WHERE owner=users.id),coalesce((SELECT cents FROM wallets WHERE owner=users.id),0) FROM users WHERE id=? OR ? ORDER BY id").bind(me.id).bind(me.admin).fetch_all(&a.db).await?;
     let layout = rows
         .iter()
         .find(|r| r.get::<i64, _>(0) == owner)
         .ok_or_else(denied)?
         .get::<String, _>(4);
-    let users:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<i64,_>(0),"login":r.get::<String,_>(1),"admin":r.get::<bool,_>(2),"blocked":r.get::<bool,_>(3),"count":r.get::<i64,_>(5)})).collect();
-    let servers: Vec<(i64, String)> =
-        sqlx::query_as("SELECT id,config FROM servers WHERE owner=? ORDER BY id")
+    let users:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<i64,_>(0),"login":r.get::<String,_>(1),"admin":r.get::<bool,_>(2),"blocked":r.get::<bool,_>(3),"count":r.get::<i64,_>(5),"balance":r.get::<i64,_>(6)})).collect();
+    let servers: Vec<(i64,String,Option<i64>,i64,String)> =
+ sqlx::query_as("SELECT s.id,config,node,tier,coalesce(url,'') FROM servers s JOIN placement ON server=s.id LEFT JOIN nodes n ON node=n.id WHERE owner=? ORDER BY s.id")
             .bind(owner)
             .fetch_all(&a.db)
             .await?;
+    let nodes = cluster::list(&a, me.admin).await?;
+    let pending = billing::pending(&a, me.id).await?;
+    let versions = a.versions.lock().await.clone();
     let metrics = a.metrics.lock().await;
     let items: Vec<_> = servers
         .into_iter()
-        .map(|(id, s)| {
+        .map(|(id, s, node, tier, url)| {
             let mut v: V = serde_json::from_str(&s).unwrap();
             v["id"] = json!(id);
+            if v["settings"]["ONLINE_MODE"].is_null() {
+                v["settings"]["ONLINE_MODE"] = json!(true);
+            }
+            v["node"] = json!(node);
+            v["tier"] = json!(tier);
+            if !url.is_empty() {
+                let host = reqwest::Url::parse(&url).unwrap();
+                v["direct"] = json!(host.host_str());
+            }
             v["port"] = json!(25564 + id);
             v["stats"] = metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}));
             v
         })
         .collect();
     Ok(Json(
-        json!({"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
+        json!({"nodes":nodes,"versions":versions,"billing":billing::enabled(),"bank":billing::configured(),"pending":pending,"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
     ))
 }
 #[derive(Serialize, Deserialize)]
@@ -350,6 +389,15 @@ async fn layout(
 #[tokio::main]
 async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all("data").await?;
+    if let Ok(key) = env::var("WORKER_KEY") {
+        let addr = env::var("BIND").unwrap_or("127.0.0.1:8081".into());
+        axum::serve(
+            tokio::net::TcpListener::bind(addr).await?,
+            cluster::worker(key),
+        )
+        .await?;
+        return Ok(());
+    }
     let db = SqlitePool::connect_with(
         SqliteConnectOptions::new()
             .filename("data/hosted.db")
@@ -377,19 +425,37 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         http,
         lock: Mutex::new(()),
         metrics: Mutex::default(),
+        caps: Mutex::default(),
+        listeners: Mutex::default(),
+        versions: Mutex::new(
+            fs::read("data/releases.json")
+                .await
+                .ok()
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_else(|| {
+                    serde_json::from_str(include_str!("../web/releases.json")).unwrap()
+                }),
+        ),
     });
+    tokio::spawn(catalog::refresh(a.clone()));
+    tokio::spawn(billing::poll(a.clone()));
+    let _ = cluster::refresh(&a).await;
     game::poll(&a).await;
     let watcher = a.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(10)).await;
-            game::poll(&watcher).await
+            tokio::join!(game::poll(&watcher), cluster::refresh(&watcher))
+                .1
+                .ok();
         }
     });
     let app = Router::new()
         .route("/api/workspace", get(workspace))
         .route("/api/auth/{mode}", post(login))
         .route("/api/users", post(users))
+        .route("/api/nodes", post(cluster::manage))
+        .route("/api/deposit", post(billing::deposit))
         .route("/api/layout/{id}", post(layout))
         .route("/api/search", get(catalog::search))
         .route(

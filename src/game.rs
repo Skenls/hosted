@@ -6,10 +6,10 @@ pub struct Config {
     name: String,
     cover: u8,
     pub loader: String,
-    version: String,
-    ram: u8,
-    cpu: u8,
-    settings: HashMap<String, V>,
+    pub version: String,
+    pub ram: u8,
+    pub cpu: u8,
+    pub settings: HashMap<String, V>,
     pub mods: Vec<catalog::Mod>,
 }
 fn validate(c: &Config) -> Result<()> {
@@ -18,14 +18,16 @@ fn validate(c: &Config) -> Result<()> {
         || c.cover > 2
         || !(1..=8).contains(&c.ram)
         || !(1..=4).contains(&c.cpu)
+        || c.version.is_empty()
+        || c.version.len() > 24
+        || !c.version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         || !matches!(
-            c.version.as_str(),
-            "1.20.1" | "1.20.4" | "1.21.1" | "1.21.4"
+            c.loader.as_str(),
+            "Paper" | "Vanilla" | "Forge" | "Fabric" | "NeoForge"
         )
-        || !matches!(c.loader.as_str(), "Paper" | "Forge" | "Fabric" | "NeoForge")
         || c.loader == "NeoForge" && c.version == "1.20.1"
         || c.mods.len() > 64
-        || c.loader == "Paper" && !c.mods.is_empty()
+        || matches!(c.loader.as_str(), "Paper" | "Vanilla") && !c.mods.is_empty()
     {
         return Err(bad("Проверьте название, версию, моды и лимиты ядра"));
     }
@@ -91,17 +93,33 @@ pub async fn read(a: &App, id: i64) -> Result<(i64, Config)> {
             .bind(id)
             .fetch_one(&a.db)
             .await?;
-    Ok((
-        owner,
-        serde_json::from_str(&data).map_err(|_| bad("Не удалось прочитать конфигурацию"))?,
-    ))
+    let mut c: Config =
+        serde_json::from_str(&data).map_err(|_| bad("Не удалось прочитать конфигурацию"))?;
+    c.settings
+        .entry("ONLINE_MODE".into())
+        .or_insert(json!(true));
+    Ok((owner, c))
 }
 pub async fn update(a: &App, id: i64, c: &Config) -> Result<()> {
+    let mut tx = a.db.begin_with("BEGIN IMMEDIATE").await?;
+    let (owner, tier): (i64, i64) =
+        sqlx::query_as("SELECT owner,tier FROM servers JOIN placement ON server=id WHERE id=?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+    let price = billing::tier(c);
+    billing::charge(&mut tx, owner, price - tier).await?;
+    sqlx::query("UPDATE placement SET tier=max(tier,?) WHERE server=?")
+        .bind(price)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("UPDATE servers SET config=? WHERE id=?")
         .bind(json!(c).to_string())
         .bind(id)
-        .execute(&a.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }
 #[derive(Deserialize)]
@@ -115,6 +133,18 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
     let me = auth(&a, &h).await?;
     me.access(input.owner)?;
     validate(&c)?;
+    if !a.versions.lock().await["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == &c.version)
+    {
+        return Err(bad("Выберите стабильную версию Minecraft"));
+    }
+    cluster::select(&a, input.id, &c, false).await?;
+    if input.id.is_none() {
+        billing::funds(&a, input.owner, billing::tier(&c)).await?;
+    }
     let mut previous = vec![];
     let mut snapshot = None;
     if let Some(id) = input.id {
@@ -150,21 +180,31 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
         if Some(json!(read(&a, id).await?.1)) != snapshot {
             return Err(bad("Сборка изменилась. Откройте настройки заново"));
         }
-        ensure_off(id).await?;
+        ensure_off(&a, id).await?;
         update(&a, id, &c).await?;
         id
     } else {
-        sqlx::query("INSERT INTO servers(owner,config) VALUES(?,?)")
+        let mut tx = a.db.begin().await?;
+        let tier = billing::tier(&c);
+        billing::charge(&mut tx, input.owner, tier).await?;
+        let id = sqlx::query("INSERT INTO servers(owner,config) VALUES(?,?)")
             .bind(input.owner)
             .bind(json!(c).to_string())
-            .execute(&a.db)
+            .execute(&mut *tx)
             .await?
-            .last_insert_rowid()
+            .last_insert_rowid();
+        sqlx::query("INSERT INTO placement(server,tier) VALUES(?,?)")
+            .bind(id)
+            .bind(tier)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        id
     };
     Ok(Json(json!({"id":id})))
 }
 
-async fn docker(args: &[&str]) -> Result<String> {
+pub async fn docker(args: &[&str]) -> Result<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(if args[0] == "run" { 600 } else { 60 }),
         Command::new("docker")
@@ -197,7 +237,13 @@ async fn status(id: i64) -> Result<String> {
     ])
     .await
 }
-pub async fn ensure_off(id: i64) -> Result<()> {
+pub async fn ensure_off(a: &App, id: i64) -> Result<()> {
+    if let Some(node) = cluster::assigned(a, id).await? {
+        node.command(a, id, "off", None).await?;
+    }
+    Ok(())
+}
+async fn local_off(id: i64) -> Result<()> {
     if !matches!(
         status(id).await?.as_str(),
         "" | "exited" | "dead" | "created"
@@ -286,6 +332,10 @@ async fn launch(id: i64, c: &Config) -> Result<()> {
         format!("MEMORY={}G", c.ram),
     ];
     for (k, v) in &c.settings {
+        if k == "ENFORCE_SECURE_PROFILE" && c.settings["ONLINE_MODE"] == false {
+            vars.push("ENFORCE_SECURE_PROFILE=false".into());
+            continue;
+        }
         let value = if let Some(s) = v.as_str() {
             s.to_owned()
         } else {
@@ -296,10 +346,12 @@ async fn launch(id: i64, c: &Config) -> Result<()> {
     for v in &vars {
         args.extend(["-e", v])
     }
-    args.push(if c.version.starts_with("1.20.") {
-        "itzg/minecraft-server:java17"
-    } else {
-        "itzg/minecraft-server:java21"
+    args.push(match version(&c.version) {
+        (1, 0..=16, _) => "itzg/minecraft-server:java8",
+        (1, 17, _) => "itzg/minecraft-server:java16",
+        (1, 18..=19, _) | (1, 20, 0..=4) => "itzg/minecraft-server:java17",
+        (1, _, _) => "itzg/minecraft-server:java21",
+        _ => "itzg/minecraft-server:java25",
     });
     docker(&args).await?;
     Ok(())
@@ -319,48 +371,86 @@ pub async fn control(
     let me = auth(&a, &h).await?;
     let (owner, c) = read(&a, id).await?;
     me.access(owner)?;
-    let n = name(id);
-    let state = status(id).await?;
-    if action == "stop" {
-        docker(&["stop", &n]).await?;
-        a.metrics.lock().await.remove(&id);
-        return ok();
-    }
-    ensure_off(id).await?;
+    let node = cluster::assigned(&a, id).await?;
     match action.as_str() {
         "start" if op.eula => {
-            if !state.is_empty() {
-                docker(&["rm", &n]).await?;
-            }
-            launch(id, &c).await?;
+            billing::funds(&a, owner, 1).await?;
+            let n = cluster::select(&a, Some(id), &c, true).await?;
+            sqlx::query("UPDATE placement SET node=?, generation=generation+1 WHERE server=?")
+                .bind(n.id)
+                .bind(id)
+                .execute(&a.db)
+                .await?;
+            n.command(&a, id, "start", Some(&c)).await?;
+            billing::meter(&a, id, true).await?;
             a.metrics
                 .lock()
                 .await
                 .insert(id, json!({"state":"starting"}));
         }
-        "delete" => {
-            if !state.is_empty() {
-                docker(&["rm", &n]).await?;
+        "stop" | "delete" => {
+            if let Some(n) = node {
+                n.command(&a, id, &action, None).await?;
             }
-            let net = format!("{n}-net");
-            if !docker(&["network", "ls", "--filter", &format!("name=^{net}$"), "-q"])
-                .await?
-                .is_empty()
-            {
-                docker(&["network", "rm", &net]).await?;
-            }
-            sqlx::query("DELETE FROM servers WHERE id=?")
+            sqlx::query("UPDATE placement SET generation=generation+1 WHERE server=?")
                 .bind(id)
                 .execute(&a.db)
                 .await?;
+            transfer::close(&a, id).await;
+            billing::meter(&a, id, false).await?;
+            if action == "delete" {
+                sqlx::query("DELETE FROM servers WHERE id=?")
+                    .bind(id)
+                    .execute(&a.db)
+                    .await?;
+            }
             a.metrics.lock().await.remove(&id);
         }
         _ => return Err(bad("Для запуска примите EULA Minecraft")),
     }
     ok()
 }
-
-fn memory_mb(s: &str) -> f64 {
+fn version(s: &str) -> (u32, u32, u32) {
+    let mut v = s.split('.').map(|x| x.parse().unwrap_or_default());
+    (
+        v.next().unwrap_or_default(),
+        v.next().unwrap_or_default(),
+        v.next().unwrap_or_default(),
+    )
+}
+pub fn transfers(s: &str) -> bool {
+    version(s) >= (1, 20, 5)
+}
+pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
+    let n = name(id);
+    match action {
+        "sample" => return sample(id).await,
+        "off" => local_off(id).await?,
+        "stop" => {
+            docker(&["stop", &n]).await?;
+        }
+        "start" | "delete" => {
+            local_off(id).await?;
+            if !status(id).await?.is_empty() {
+                docker(&["rm", &n]).await?;
+            }
+            if action == "start" {
+                launch(id, c.ok_or_else(denied)?).await?;
+            } else {
+                let net = format!("{n}-net");
+                if !docker(&["network", "ls", "--filter", &format!("name=^{net}$"), "-q"])
+                    .await?
+                    .is_empty()
+                {
+                    docker(&["network", "rm", &net]).await?;
+                }
+            }
+        }
+        _ => return Err(denied()),
+    }
+    Ok(json!({"ok":true}))
+}
+pub fn memory_mb(s: &str) -> f64 {
     let raw = s.split('/').next().unwrap_or("").trim();
     let n: f64 = raw
         .trim_end_matches(char::is_alphabetic)
@@ -404,19 +494,55 @@ async fn sample(id: i64) -> Result<V> {
         _ => Ok(json!({"state":"off"})),
     }
 }
-pub async fn poll(a: &App) {
-    let Ok(ids) = sqlx::query_scalar::<_, i64>("SELECT id FROM servers")
-        .fetch_all(&a.db)
+async fn monitor(a: Shared, id: i64, generation: i64) -> Result<()> {
+    let _guard = a.lock.lock().await;
+    let Some(n) = cluster::assigned(&a, id).await? else {
+        return Ok(());
+    };
+    drop(_guard);
+    let mut stats = n
+        .command(&a, id, "sample", None)
         .await
+        .unwrap_or(json!({"state":"unknown"}));
+    let _guard = a.lock.lock().await;
+    if sqlx::query_scalar::<_, i64>("SELECT generation FROM placement WHERE server=?")
+        .bind(id)
+        .fetch_optional(&a.db)
+        .await?
+        != Some(generation)
+    {
+        return Ok(());
+    }
+    let running = matches!(stats["state"].as_str(), Some("on" | "starting"));
+    if stats["state"] != "unknown" && billing::meter(&a, id, running).await? {
+        n.command(&a, id, "stop", None).await?;
+        stats = json!({"state":"off"});
+    }
+    if stats["state"] == "on" && n.id != 0 && transfers(&read(&a, id).await?.1.version) {
+        stats["transfer"] = json!(transfer::open(&a, id, n.host()).await);
+    } else {
+        transfer::close(&a, id).await;
+    }
+    a.metrics.lock().await.insert(id, stats);
+    Ok(())
+}
+pub async fn poll(a: &Shared) {
+    let Ok(ids) = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT server,generation FROM placement WHERE node IS NOT NULL",
+    )
+    .fetch_all(&a.db)
+    .await
     else {
         return;
     };
     let mut jobs = tokio::task::JoinSet::new();
-    for id in ids {
-        jobs.spawn(async move { (id, sample(id).await.unwrap_or(json!({"state":"unknown"}))) });
+    for (id, generation) in ids {
+        jobs.spawn(monitor(a.clone(), id, generation));
     }
-    while let Some(Ok((id, stats))) = jobs.join_next().await {
-        a.metrics.lock().await.insert(id, stats);
+    while let Some(res) = jobs.join_next().await {
+        if !matches!(res, Ok(Ok(()))) {
+            eprintln!("Не удалось обновить состояние ядра")
+        }
     }
 }
 

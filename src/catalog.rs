@@ -91,7 +91,7 @@ pub struct Mod {
     #[serde(default)]
     pub file: String,
 }
-async fn store(data: &[u8]) -> Result<String> {
+pub async fn store(data: &[u8]) -> Result<String> {
     if data.len() > LIMIT || !data.starts_with(b"PK\x03\x04") {
         return Err(bad("Нужен JAR до 64 МБ"));
     }
@@ -249,8 +249,8 @@ pub async fn upload(
         return Err(denied());
     }
     let (_, mut config) = game::read(&a, id).await?;
-    game::ensure_off(id).await?;
-    if config.loader == "Paper"
+    game::ensure_off(&a, id).await?;
+    if matches!(config.loader.as_str(), "Paper" | "Vanilla")
         || !q.title.ends_with(".jar")
         || q.title.len() > 180
         || config.mods.len() >= 64
@@ -269,4 +269,66 @@ pub async fn upload(
     });
     game::update(&a, id, &config).await?;
     ok()
+}
+
+async fn versions(a: &App, id: &str) -> Result<std::collections::HashSet<String>> {
+    let data = fetch(
+        a.http
+            .get(format!("{MR}/project/{id}/version"))
+            .query(&[("loaders", r#"["fabric"]"#)]),
+    )
+    .await?;
+    Ok(data
+        .as_array()
+        .ok_or_else(denied)?
+        .iter()
+        .filter(|v| {
+            v["loaders"]
+                .as_array()
+                .is_some_and(|l| l.iter().any(|x| x == "fabric"))
+                && v["files"].as_array().is_some_and(|files| {
+                    files.iter().any(|f| {
+                        f["primary"] == true
+                            && f["filename"].as_str().is_some_and(|s| s.ends_with(".jar"))
+                    })
+                })
+        })
+        .flat_map(|v| v["game_versions"].as_array().into_iter().flatten())
+        .filter_map(|v| v.as_str().map(str::to_owned))
+        .collect())
+}
+pub async fn refresh(a: Shared) {
+    loop {
+        let (manifest, api, lithium, ferrite) = tokio::join!(
+            fetch(
+                a.http
+                    .get("https://piston-meta.mojang.com/mc/game/version_manifest_v2.json")
+            ),
+            versions(&a, "P7dR8mSH"),
+            versions(&a, "gvQqBUqZ"),
+            versions(&a, "uXXizFIs")
+        );
+        let mut wait = 300;
+        if let (Ok(m), Ok(x), Ok(y), Ok(z)) = (manifest, api, lithium, ferrite) {
+            let releases: Vec<_> = m["versions"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|v| v["type"] == "release")
+                .filter_map(|v| v["id"].as_str())
+                .collect();
+            if !releases.is_empty() {
+                let recommended: Vec<_> = releases
+                    .iter()
+                    .copied()
+                    .filter(|v| x.contains(*v) && y.contains(*v) && z.contains(*v))
+                    .collect();
+                let value = json!({"releases":releases,"recommended":recommended});
+                *a.versions.lock().await = value.clone();
+                let _ = fs::write("data/releases.json", value.to_string()).await;
+                wait = 21600;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+    }
 }

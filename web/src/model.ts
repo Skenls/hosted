@@ -1,7 +1,15 @@
 import schema from '../settings.json'
 export type Mod = { source: string; key: string; title: string; desc?: string }
-export type User = { id: number; login: string; admin: boolean; blocked: boolean; count: number }
+export type User = {
+  id: number
+  login: string
+  admin: boolean
+  blocked: boolean
+  balance?: number
+  count: number
+}
 export type Stats = {
+  transfer?: boolean
   state: 'on' | 'off' | 'starting' | 'error' | 'unknown'
   cpu?: number
   memory?: number
@@ -18,10 +26,22 @@ export type Config = {
   mods: Mod[]
   settings: Record<string, string | number | boolean>
 }
-export type Server = Config & { id: number; port: number; stats: Stats }
+export type Server = Config & {
+  id: number
+  direct?: string
+  node?: number
+  tier?: number
+  port: number
+  stats: Stats
+}
 export type Point = { x: number; y: number }
 export type Layout = { positions?: Record<string, Point>; widgets?: string[] }
 export type Space = {
+  nodes?: NodeInfo[]
+  versions?: { releases: string[]; recommended: string[] }
+  billing?: boolean
+  bank?: boolean
+  pending?: { url?: string; cents: number }
   me: number
   owner: number
   users: User[]
@@ -116,3 +136,11 @@ export function local(): Space {
   return JSON.parse(localStorage.getItem('hosted-demo') || 'null') || demo
 }
 export const gb = (mb: number) => (mb / 1024).toLocaleString('ru', { maximumFractionDigits: 1 })
+export type NodeInfo = {
+  id: number
+  url: string
+  enabled: boolean
+  capacity?: { cpu: number; ram: number; load: number }
+}
+export const money = (cents = 0) => '$' + (cents / 100).toFixed(2)
+export const rate = (c: Config) => 375 * c.cpu + Math.round(187.5 * c.ram)

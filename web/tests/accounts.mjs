@@ -8,7 +8,13 @@ const cwd = mkdtempSync('.cache/ui-')
 symlinkSync(resolve('web'), cwd + '/web')
 const proc = spawn(resolve('target/debug/hosted'), [], {
   cwd,
-  env: { ...process.env, BIND: '127.0.0.1:18475', REDIS_URL: 'redis://127.0.0.1:6381/13' },
+  env: {
+    ...process.env,
+    BILLING: 'false',
+    LARP_KEY: '',
+    BIND: '127.0.0.1:18475',
+    REDIS_URL: 'redis://127.0.0.1:6381/13',
+  },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
@@ -36,6 +42,10 @@ try {
   await page.getByText('Создать первое ядро').waitFor()
 
   await click('Пользователи')
+  await click('Игровые узлы')
+  await modal.getByText('Сервер панели').waitFor()
+  await page.keyboard.press('Escape')
+  await click('Пользователи')
   await click('Добавить пользователя')
   await login('test314')
   await click('Сохранить')
@@ -45,7 +55,18 @@ try {
   await page.locator('h1').filter({ hasText: 'test314' }).waitFor()
   await click('Создать первое ядро')
   await page.getByPlaceholder('Например, Берёзовая роща').fill('Лесной берег')
+  const versions = page.getByLabel('Версия Minecraft')
+  assert((await versions.locator('option').count()) >= 100)
+  await versions.selectOption('1.0')
+  assert.equal(await modal.getByText('Рекомендуемое').count(), 0)
+  await versions.selectOption('1.21.1')
+  await modal.getByText('Рекомендуемое').waitFor()
   await modal.getByText('Модовое').click()
+  await click('Сервер', modal)
+  const online = page.getByLabel(/Проверять аккаунт/)
+  assert(await online.isChecked())
+  await online.uncheck()
+  await modal.getByText(/Без проверки аккаунта/).waitFor()
   await click('Мир', modal)
   await page.getByLabel('Сид мира').fill('432101')
   await click('Моды', modal)
@@ -74,6 +95,16 @@ try {
   await page.keyboard.press('Escape')
   await click('Запустить Лесной берег')
   assert(!(await page.locator('input[required]').isChecked()))
+  await page.keyboard.press('Escape')
+  await click('test314')
+  await click('Выйти')
+  await click('Войти')
+  await click('Создать аккаунт')
+  await login('signup')
+  await click('Зарегистрироваться')
+  await click('signup')
+  await modal.getByText('Баланс').click()
+  await modal.getByText(/Владелец панели отключил/).waitFor()
   console.log('Real UI / API / Redis / SQLite passed')
 } catch (e) {
   console.error(e.message)

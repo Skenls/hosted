@@ -1026,3 +1026,44 @@ main {
     max-width: calc(100% - 46px);
   }
 }
+.credit {
+  display: grid;
+  gap: 6px;
+  padding: 20px;
+  border-radius: 16px;
+  background: #ecf4ff;
+  color: #184273;
+  margin-bottom: 20px;
+}
+.credit strong {
+  font-size: 36px;
+  font-variant-numeric: tabular-nums;
+}
+.credit span {
+  font-size: 14px;
+}
+.checkout {
+  display: block;
+  text-align: center;
+  padding: 12px;
+  background: var(--blue);
+  color: white;
+  border-radius: 12px;
+  text-decoration: none;
+}
+.risk {
+  grid-column: 1/-1;
+  background: #fff2df;
+  padding: 14px;
+  border-radius: 12px;
+  color: #754411;
+}
+.account .wallet {
+  color: var(--blue);
+  font-variant-numeric: tabular-nums;
+}
+@media (max-width: 970px) {
+  .account .wallet {
+    display: none;
+  }
+}

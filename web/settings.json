@@ -4,6 +4,7 @@
   "MAX_PLAYERS":["Мест для игроков",20,1,200],
   "PLAYER_IDLE_TIMEOUT":["Кик за простой, мин (0 отключает)",0,0,1440],
   "HIDE_ONLINE_PLAYERS":["Скрывать имена в списке",false],
+  "ONLINE_MODE":["Проверять аккаунт Minecraft (online-mode)",true],
   "ENABLE_WHITELIST":["Только по списку",false],
   "WHITELIST":["Ники через запятую","",1024],
   "ENFORCE_WHITELIST":["Отключать удалённых из списка",false],

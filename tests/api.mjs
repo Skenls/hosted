@@ -13,6 +13,7 @@ writeFileSync(
   cwd + '/docker',
   `#!/bin/sh
 case "$1" in
+ info) echo '8 16746020864' ;;
  run) printf '%s\\n' "$@" > arguments; touch running ;;
  ps) if test -f running; then echo running; fi ;;
  exec) echo 'There are 3 of a max of 20 players online: One, Two, Three' ;;
@@ -30,6 +31,8 @@ const proc = spawn(resolve('target/debug/hosted'), [], {
     BIND: bind,
     REDIS_URL: 'redis://127.0.0.1:6381/14',
     CURSEFORGE_API_KEY: '',
+    BILLING: 'false',
+    LARP_KEY: '',
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
@@ -64,6 +67,16 @@ try {
   await call('auth/setup', '', player, 403)
   await call('users', admin, player)
   user = await call('auth/login', '', player)
+  const registered = await call('auth/register', '', {
+    login: 'new-user',
+    password: crypto.randomUUID(),
+    admin: true,
+  })
+  const newbie = await call('workspace', registered)
+  assert.equal(newbie.users[0].admin, false)
+  assert(newbie.versions.releases.includes('1.0'))
+  assert(!newbie.versions.recommended.includes('1.0'))
+  await call('nodes', registered, { id: 0, enabled: false }, 403)
   const uid = (await call('workspace', user)).me
   assert.equal(uid, 2)
   await call('workspace?owner=1', user, undefined, 403)
@@ -93,6 +106,8 @@ try {
     { ...payload, config: { ...config, mods: [{ source: 'JAR', key: 'test', title: 'local' }] } },
     403,
   )
+  config.settings.ONLINE_MODE = false
+  await call('servers', user, { config: { ...config, version: '25w12a' }, owner: uid }, 400)
   const { id } = await call('servers', user, payload)
   await call('servers', admin, { ...payload, id })
   await call('servers/' + id + '/start', user, {}, 400)
@@ -114,6 +129,8 @@ try {
     'AUTOSTOP_TIMEOUT_EST=600',
     'ENABLE_AUTOSTOP=TRUE',
     'TYPE=FABRIC',
+    'ONLINE_MODE=false',
+    'ENFORCE_SECURE_PROFILE=false',
     'VERSION=1.21.1',
     '--restart=no',
     '127.0.0.1:25565:25565',
