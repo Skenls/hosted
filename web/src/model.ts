@@ -150,6 +150,11 @@ export type NodeInfo = {
     memory: number
     usage: number
     reserved: number
+    swap_enabled?: boolean
+    swap_total?: number
+    swap_free?: number
+    physical_budget?: number
+    swap_budget?: number
   }
 }
 export const money = (cents = 0) => '$' + (cents / 100).toFixed(2)

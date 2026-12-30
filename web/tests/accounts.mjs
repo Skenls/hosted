@@ -58,7 +58,7 @@ try {
   const moves = []
   await page.route('**/api/workspace*', async (route) => {
     const data = await (await route.fetch()).json()
-    data.nodes.push({ ...data.nodes[0], id: 5, url: 'https://example.test' })
+    data.nodes.push({ ...data.nodes[0], id: 5, url: 'https://example.test', capacity: { ...data.nodes[0].capacity, swap_enabled: true, swap_total: 4096, swap_free: 4076, physical_budget: 925, swap_budget: 3820, ram: 3.75, cpu: 2 } })
     data.fleet = [
       {
         id: 14,
@@ -78,6 +78,9 @@ try {
     return route.fulfill({ json: { ok: true } })
   })
   await page.reload()
+  await page.getByRole('button', { name: /example.test/ }).click()
+  await page.getByText(/Swap:.*бюджет RAM 925 МБ/).waitFor()
+  await page.getByRole('button', { name: /Сервер панели/ }).click()
   for (const action of ['Перенести', 'Перенести все']) {
     await click(action)
     if (action === 'Перенести') {

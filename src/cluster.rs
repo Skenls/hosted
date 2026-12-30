@@ -13,6 +13,16 @@ pub struct Capacity {
     usage: f64,
     #[serde(default)]
     reserved: i64,
+    #[serde(default)]
+    swap_enabled: bool,
+    #[serde(default)]
+    swap_total: i64,
+    #[serde(default)]
+    swap_free: i64,
+    #[serde(default)]
+    physical_budget: i64,
+    #[serde(default)]
+    swap_budget: i64,
 }
 impl Capacity {
     pub fn fits(&self, c: &Config) -> bool {
@@ -24,6 +34,104 @@ fn available(cpu: i64, mem: i64, reserved_nano: i64, used: f64) -> (f64, f64) {
     let quarters = ((cpu * 1_000_000_000 - reserved_nano).max(0) / 250_000_000).min(16);
     let memory_quarters = ((mem - used.ceil() as i64 - 1280).max(0) / 256).min(32);
     (quarters as f64 / 4., memory_quarters as f64 / 4.)
+}
+pub fn swap_enabled() -> bool {
+    env::var("HOSTED_USE_SWAP").as_deref() == Ok("true")
+}
+fn swap_budget(
+    mem: i64,
+    available: i64,
+    used: f64,
+    gap: f64,
+    swap_free: i64,
+    reserved_swap: i64,
+) -> (i64, i64) {
+    // MemAvailable excludes real host pressure; reserve the unused part of each running game's RAM limit too.
+    let physical = (mem - used.ceil() as i64 - 512)
+        .min(available - gap.ceil() as i64 - 512)
+        .max(0);
+    // Conservatively reserve the entire game swap limit as well as already-used swap, leaving 256 MiB for the OS.
+    let swap = swap_free
+        .saturating_sub(reserved_swap)
+        .saturating_sub(256)
+        .max(0);
+    (physical, swap)
+}
+fn swap_java_capacity(physical: i64, swap: i64) -> f64 {
+    if physical < 512 {
+        0.
+    } else {
+        (((physical + swap - 768).max(0) / 256).min(32)) as f64 / 4.
+    }
+}
+fn swap_limits(heap: i64, physical: i64, swap: i64) -> Option<(i64, i64)> {
+    let total = heap + 768;
+    let resident = total.min(physical);
+    (resident >= 512 && total - resident <= swap).then_some((resident, total))
+}
+fn meminfo_mib(info: &str, key: &str) -> Result<i64> {
+    info.lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            (name == key)
+                .then(|| value.split_whitespace().next()?.parse::<i64>().ok())
+                .flatten()
+        })
+        .filter(|v| *v >= 0)
+        .map(|v| v / 1024)
+        .ok_or_else(|| unavailable("Нет данных о памяти или swap хоста"))
+}
+fn limit_mib(bytes: i64) -> i64 {
+    (bytes / 1048576) + i64::from(bytes % 1048576 > 0)
+}
+fn extra_swap(memory: i64, combined: i64) -> i64 {
+    match combined {
+        -1 => i64::MAX,
+        0 => limit_mib(memory),
+        _ => limit_mib(combined.saturating_sub(memory).max(0)),
+    }
+}
+pub async fn launch_memory(c: &Config) -> Result<Option<(i64, i64)>> {
+    if !swap_enabled() {
+        return Ok(None);
+    }
+    let cap = capacity().await?;
+    if !cap.fits(c) {
+        return Err(bad("Недостаточно CPU, RAM или swap на узле"));
+    }
+    swap_limits((c.ram * 1024.) as i64, cap.physical_budget, cap.swap_budget)
+        .map(Some)
+        .ok_or_else(|| bad("Недостаточно физической памяти или swap на узле"))
+}
+pub async fn check_resume(name: &str) -> Result<()> {
+    if !swap_enabled() {
+        return Ok(());
+    }
+    let cap = capacity().await?;
+    let r = docker(&[
+        "inspect",
+        "--format",
+        "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}",
+        name,
+    ])
+    .await?;
+    let values: Vec<i64> = r
+        .split_whitespace()
+        .map(str::parse)
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| unavailable("Нет данных о резерве ядра"))?;
+    let [cpu, memory, combined] = values.as_slice() else {
+        return Err(unavailable("Нет данных о резерве ядра"));
+    };
+    if *memory <= 0
+        || *cpu <= 0
+        || *cpu as f64 / 1_000_000_000. > cap.cpu
+        || limit_mib(*memory) > cap.physical_budget
+        || extra_swap(*memory, *combined) > cap.swap_budget
+    {
+        return Err(bad("Недостаточно CPU, RAM или swap для возобновления ядра"));
+    }
+    Ok(())
 }
 async fn capacity() -> Result<Capacity> {
     let raw = docker(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).await?;
@@ -39,7 +147,9 @@ async fn capacity() -> Result<Capacity> {
         "{{.Name}} {{.CPUPerc}} {{.MemUsage}}",
     ])
     .await?;
+    let use_swap = swap_enabled();
     let (mut busy, mut used, mut allocated) = (0., 0., 0);
+    let (mut gap, mut reserved_swap) = (0., 0_i64);
     for line in stats.lines() {
         let mut f = line.split_whitespace();
         let name = f.next().unwrap_or("");
@@ -52,26 +162,52 @@ async fn capacity() -> Result<Capacity> {
         let current = game::memory_mb(line.splitn(3, ' ').nth(2).unwrap_or(""));
         used += current;
         if name.starts_with("hosted-mc-") {
-            let raw = docker(&[
-                "inspect",
-                "--format",
-                "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}",
-                name,
-            ])
-            .await?;
-            if let Some((cores, bytes)) = raw.split_once(' ') {
-                allocated += cores
-                    .parse::<i64>()
-                    .map_err(|_| unavailable("Нет данных о лимите CPU"))?;
-                used +=
-                    (bytes.parse::<i64>().unwrap_or_default() as f64 / 1048576. - current).max(0.);
+            let format = if use_swap {
+                "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}"
+            } else {
+                "{{.HostConfig.NanoCpus}} {{.HostConfig.Memory}}"
+            };
+            let raw = docker(&["inspect", "--format", format, name]).await?;
+            let values: Vec<i64> = raw
+                .split_whitespace()
+                .map(str::parse)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| unavailable("Нет данных о лимитах CPU и памяти"))?;
+            if values.len() < 2 || values[0] <= 0 || values[1] <= 0 || use_swap && values.len() != 3
+            {
+                return Err(unavailable("Нет данных о лимитах CPU и памяти"));
+            }
+            allocated += values[0];
+            let extra = (values[1] as f64 / 1048576. - current).max(0.);
+            used += extra;
+            gap += extra;
+            if use_swap {
+                reserved_swap = reserved_swap.saturating_add(extra_swap(values[1], values[2]));
             }
         }
     }
     if cpu < 1 || mem < 1 {
         return Err(unavailable("Не удалось измерить ресурсы"));
     }
-    let (free_cpu, free_ram) = available(cpu, mem, allocated, used);
+    let (free_cpu, mut free_ram) = available(cpu, mem, allocated, used);
+    let (mut swap_total, mut swap_free, mut physical_budget, mut swap_budget_mib) = (0, 0, 0, 0);
+    if use_swap {
+        if docker(&["info", "--format", "{{.SwapLimit}}"]).await? != "true" {
+            return Err(unavailable("Docker не поддерживает ограничения swap"));
+        }
+        let info = fs::read_to_string("/proc/meminfo").await?;
+        swap_total = meminfo_mib(&info, "SwapTotal")?;
+        swap_free = meminfo_mib(&info, "SwapFree")?;
+        (physical_budget, swap_budget_mib) = swap_budget(
+            mem,
+            meminfo_mib(&info, "MemAvailable")?,
+            used,
+            gap,
+            swap_free,
+            reserved_swap,
+        );
+        free_ram = swap_java_capacity(physical_budget, swap_budget_mib);
+    }
     Ok(Capacity {
         cpu: free_cpu,
         ram: free_ram,
@@ -79,6 +215,11 @@ async fn capacity() -> Result<Capacity> {
         memory: mem,
         usage: (busy / cpu as f64).clamp(0., 100.),
         reserved: used.ceil() as i64,
+        swap_enabled: use_swap,
+        swap_total,
+        swap_free,
+        physical_budget,
+        swap_budget: swap_budget_mib,
         load: ((busy / 100. + allocated as f64 / 1_000_000_000.) / cpu as f64 + used / mem as f64)
             / 3.,
     })
@@ -193,7 +334,7 @@ pub async fn refresh(a: &Shared) -> Result<()> {
 pub async fn list(a: &App, admin: bool) -> Result<Vec<V>> {
     let all = nodes(a).await?;
     let caps = a.caps.lock().await;
-    Ok(all.iter().filter(|n|admin || n.enabled).map(|n|json!({"id":n.id,"url":if admin{&n.url}else{""},"enabled":n.enabled,"capacity":caps.get(&n.id).map(|cap|if admin {json!(cap)}else{json!({"cpu":cap.cpu,"ram":cap.ram})})})).collect())
+    Ok(all.iter().filter(|n|admin || n.enabled).map(|n|json!({"id":n.id,"url":if admin{&n.url}else{""},"enabled":n.enabled,"capacity":caps.get(&n.id).map(|cap|if admin {json!(cap)}else{json!({"cpu":cap.cpu,"ram":cap.ram,"swap_enabled":cap.swap_enabled,"physical_budget":cap.physical_budget})})})).collect())
 }
 pub async fn select(a: &Shared, id: Option<i64>, c: &Config, live: bool) -> Result<Node> {
     let fixed = if let Some(id) = id {
@@ -331,6 +472,18 @@ pub async fn fleet(a: &App) -> Result<Vec<V>> {
 #[cfg(test)]
 mod resource_tests {
     use super::*;
+    #[test]
+    fn swap_budget_preserves_physical_and_disk_reserves() {
+        let (physical, swap) = swap_budget(1936, 1437, 14., 0., 4076, 0);
+        assert_eq!((physical, swap), (925, 3820));
+        assert_eq!(swap_java_capacity(physical, swap), 3.75);
+        assert_eq!(swap_limits(3072, physical, swap), Some((925, 3840)));
+        assert_eq!(swap_limits(4096, physical, swap), None);
+        assert_eq!(swap_limits(512, 511, 4096), None);
+        let (physical, swap) = swap_budget(1936, 1437, 1014., 1000., 4076, 3000);
+        assert_eq!((physical, swap), (0, 820));
+        assert_eq!(swap_java_capacity(physical, swap), 0.);
+    }
     #[test]
     fn quarter_units_are_not_rounded_up() {
         assert_eq!(available(2, 1936, 0, 39.), (2., 0.5));

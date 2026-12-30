@@ -117,6 +117,7 @@ export function Fleet({ space, offline, refresh, connect }: Props) {
                 <small>
                   Для нового ядра до {c.cpu} CPU и {ramLabel(c.ram)}
                 </small>
+                {c.swap_enabled && <small>Swap: {gb(c.swap_free ?? 0)} из {gb(c.swap_total ?? 0)} ГБ свободно · бюджет RAM {c.physical_budget ?? 0} МБ</small>}
               </div>
               <div>
                 <small>Работают</small>

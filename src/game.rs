@@ -270,6 +270,7 @@ pub async fn local_off(id: i64) -> Result<()> {
 }
 async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
     validate(c)?;
+    let swap = cluster::launch_memory(c).await?;
     let n = name(id);
     let net = format!("{n}-net");
     if docker(&["network", "ls", "--filter", &format!("name=^{net}$"), "-q"])
@@ -303,7 +304,11 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
         env::var("GAME_BIND").unwrap_or("127.0.0.1".into()),
         25564 + id
     );
-    let memory = format!("{}m", (c.ram * 1024.) as u32 + 768);
+    let memory = format!(
+        "{}m",
+        swap.map(|(resident, _)| resident)
+            .unwrap_or((c.ram * 1024.) as i64 + 768)
+    );
     let cpu = c.cpu.to_string();
     let mut args = vec![
         if create_only { "create" } else { "run" },
@@ -333,6 +338,10 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
         "-v",
         &mount,
     ];
+    let swap_limit = swap.map(|(_, total)| format!("{total}m"));
+    if let Some(limit) = &swap_limit {
+        args.extend(["--memory-swap", limit]);
+    }
     if !create_only {
         args.push("-d");
     }
@@ -456,7 +465,13 @@ fn version(s: &str) -> (u32, u32, u32) {
 pub fn transfers(s: &str) -> bool {
     version(s) >= (1, 20, 5)
 }
+static SWAP_START_LOCK: Mutex<()> = Mutex::const_new(());
 pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
+    let _guard = if cluster::swap_enabled() && matches!(action, "start" | "resume" | "prepare") {
+        Some(SWAP_START_LOCK.lock().await)
+    } else {
+        None
+    };
     let n = name(id);
     match action {
         "sample" => return sample(id).await,
@@ -471,6 +486,7 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
             launch(id, c.ok_or_else(denied)?, true).await?;
         }
         "resume" => {
+            cluster::check_resume(&n).await?;
             docker(&["start", &n]).await?;
         }
         "start" | "delete" => {

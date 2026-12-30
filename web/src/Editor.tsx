@@ -360,6 +360,9 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
               ))}
             </div>
             {c.ram < 1 && <p>256 и 512 МБ подходят не всем версиям Minecraft. Новым и модовым сборкам может потребоваться больше памяти.</p>}
+            {nodes.some((n) => n.swap_enabled && n.cpu >= c.cpu && n.ram >= c.ram && c.ram * 1024 + 768 > (n.physical_budget ?? 0)) && (
+              <p>Выбранное ядро может использовать swap на диске. Это заметно медленнее ОЗУ и может снижать TPS.</p>
+            )}
             {!fits && (
               <p role="alert">
                 {maxCpu
