@@ -7,8 +7,8 @@ pub struct Config {
     cover: u8,
     pub loader: String,
     pub version: String,
-    pub ram: u8,
-    pub cpu: u8,
+    pub ram: f64,
+    pub cpu: f64,
     #[serde(default)]
     pub commands: Vec<String>,
     pub settings: HashMap<String, V>,
@@ -18,8 +18,8 @@ fn validate(c: &Config) -> Result<()> {
     if c.name.trim().is_empty()
         || c.name.chars().count() > 36
         || c.cover > 2
-        || !(1..=8).contains(&c.ram)
-        || !(1..=4).contains(&c.cpu)
+        || ![0.25, 0.5, 1., 2., 3., 4., 5., 6., 7., 8.].contains(&c.ram)
+        || ![0.25, 0.5, 1., 1.25, 1.5, 2., 3., 4.].contains(&c.cpu)
         || c.version.is_empty()
         || c.version.len() > 24
         || !c.version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
@@ -303,7 +303,7 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
         env::var("GAME_BIND").unwrap_or("127.0.0.1".into()),
         25564 + id
     );
-    let memory = format!("{}m", c.ram as u32 * 1024 + 768);
+    let memory = format!("{}m", (c.ram * 1024.) as u32 + 768);
     let cpu = c.cpu.to_string();
     let mut args = vec![
         if create_only { "create" } else { "run" },
@@ -349,7 +349,7 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
         "EXISTING_WHITELIST_FILE=SYNCHRONIZE".into(),
         format!("TYPE={}", c.loader.to_uppercase()),
         format!("VERSION={}", c.version),
-        format!("MEMORY={}G", c.ram),
+        format!("MEMORY={}M", (c.ram * 1024.) as u32),
     ];
     if !c.commands.is_empty() {
         fs::copy("target/grants.jar", format!("data/grants-{id}.jar"))
@@ -621,12 +621,42 @@ mod tests {
             cover: 0,
             version: "1.21.1".into(),
             loader: "Fabric".into(),
-            cpu: 2,
-            ram: 3,
+            cpu: 2.,
+            ram: 3.,
             commands: vec![],
             mods: vec![],
             settings,
         }
+    }
+    #[test]
+    fn fractional_resources_keep_legacy_configs_and_exact_billing() {
+        let old = config();
+        let mut data = json!(old);
+        assert!(serde_json::from_value::<Config>(data.clone()).is_ok());
+        for (cpu, ram) in [
+            (0.25, 0.25),
+            (0.5, 0.5),
+            (1.0, 1.0),
+            (1.25, 2.0),
+            (1.5, 3.0),
+        ] {
+            data["cpu"] = json!(cpu);
+            data["ram"] = json!(ram);
+            let c: Config =
+                serde_json::from_value(data.clone()).expect("fractional resource config");
+            assert!(validate(&c).is_ok());
+            assert_eq!(
+                billing::rate(&c),
+                (375.0_f64 * cpu).round() as i64 + (187.5_f64 * ram).round() as i64
+            );
+        }
+        data["cpu"] = json!(0.3);
+        assert!(
+            serde_json::from_value::<Config>(data.clone()).map_or(true, |c| validate(&c).is_err())
+        );
+        data["cpu"] = json!(0.5);
+        data["ram"] = json!(0.1);
+        assert!(serde_json::from_value::<Config>(data).map_or(true, |c| validate(&c).is_err()));
     }
     #[test]
     fn creation_prices() {

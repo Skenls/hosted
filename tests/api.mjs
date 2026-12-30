@@ -90,8 +90,8 @@ try {
     loader: 'Fabric',
     version: '1.21.1',
     cover: 1,
-    cpu: 1,
-    ram: 2,
+    cpu: 0.25,
+    ram: 0.5,
     settings: Object.fromEntries(
       Object.values(schema).flatMap((group) => Object.entries(group).map(([k, v]) => [k, v[1]])),
     ),
@@ -100,6 +100,7 @@ try {
   const payload = { config, owner: uid }
   await call('servers', user, { config, owner: 1 }, 403)
   await call('servers', user, { ...payload, config: { ...config, ram: 0 } }, 400)
+  await call('servers', user, { ...payload, config: { ...config, cpu: 0.3 } }, 400)
   await call(
     'servers',
     user,
@@ -134,6 +135,9 @@ try {
   }
   await call('servers/' + id + '/start', user, { eula: true })
   const args = readFileSync(cwd + '/arguments', 'utf8').split('\n')
+  assert.equal(args[args.indexOf('--cpus') + 1], '0.25')
+  assert.equal(args[args.indexOf('--memory') + 1], '1280m')
+  assert(args.includes('MEMORY=512M'))
   for (const flag of [
     'AUTOSTOP_TIMEOUT_INIT=600',
     'AUTOSTOP_TIMEOUT_EST=600',

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { ArrowRightLeft, Plus } from 'lucide-react'
-import { api, gb, labels, type Space, type NodeInfo, type FleetItem } from './model'
+import { api, gb, labels, ramLabel, type Space, type NodeInfo, type FleetItem } from './model'
 
 const phase = {
   queued: 'В очереди',
@@ -115,7 +115,7 @@ export function Fleet({ space, offline, refresh, connect }: Props) {
                 </strong>
                 <progress value={c.reserved} max={c.memory} />
                 <small>
-                  Для нового ядра до {c.cpu} CPU и {c.ram} ГБ
+                  Для нового ядра до {c.cpu} CPU и {ramLabel(c.ram)}
                 </small>
               </div>
               <div>
@@ -164,7 +164,7 @@ export function Fleet({ space, offline, refresh, connect }: Props) {
                 >
                   {targets.map((t) => (
                     <option key={t.id} value={t.id}>
-                      {title(t)} · до {t.capacity!.cpu} CPU и {t.capacity!.ram} ГБ
+                      {title(t)} · до {t.capacity!.cpu} CPU и {ramLabel(t.capacity!.ram)}
                     </option>
                   ))}
                 </select>
@@ -197,7 +197,7 @@ export function Fleet({ space, offline, refresh, connect }: Props) {
               <div>
                 <b>{w.name}</b>
                 <small>
-                  {w.owner} · {w.cpu} CPU · {w.ram} ГБ
+                  {w.owner} · {w.cpu} CPU · {ramLabel(w.ram)}
                 </small>
               </div>
               <div>

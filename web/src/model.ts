@@ -153,7 +153,10 @@ export type NodeInfo = {
   }
 }
 export const money = (cents = 0) => '$' + (cents / 100).toFixed(2)
-export const rate = (c: Config) => 375 * c.cpu + Math.round(187.5 * c.ram)
+export const RAM_OPTIONS = [0.25, 0.5, 1, 2, 3, 4, 5, 6, 7, 8]
+export const CPU_OPTIONS = [0.25, 0.5, 1, 1.25, 1.5, 2, 3, 4]
+export const ramLabel = (ram: number) => ram < 1 ? `${ram * 1024} МБ` : `${ram.toLocaleString('ru')} ГБ`
+export const rate = (c: Config) => Math.round(375 * c.cpu) + Math.round(187.5 * c.ram)
 export type FleetItem = Pick<Server, 'id' | 'name' | 'cover' | 'node' | 'ram' | 'cpu' | 'stats'> & {
   owner: string
   phase?: 'queued' | 'copy' | 'cleanup' | 'rollback' | 'failed'

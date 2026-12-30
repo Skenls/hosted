@@ -11,7 +11,7 @@ pub fn enabled() -> bool {
     }
 }
 pub fn rate(c: &game::Config) -> i64 {
-    375 * c.cpu as i64 + (375 * c.ram as i64 + 1) / 2
+    (375. * c.cpu).round() as i64 + (187.5 * c.ram).round() as i64
 }
 pub fn tier(c: &game::Config) -> i64 {
     if matches!(c.loader.as_str(), "Paper" | "Vanilla") {

@@ -2,8 +2,8 @@ use super::*;
 use game::{Config, docker};
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Capacity {
-    cpu: i64,
-    ram: i64,
+    cpu: f64,
+    ram: f64,
     load: f64,
     #[serde(default)]
     cores: i64,
@@ -16,8 +16,14 @@ pub struct Capacity {
 }
 impl Capacity {
     pub fn fits(&self, c: &Config) -> bool {
-        self.cpu >= c.cpu as i64 && self.ram >= c.ram as i64
+        self.cpu >= c.cpu && self.ram >= c.ram
     }
+}
+// Keep the wire format in CPU cores and GiB; quarters are exact in binary.
+fn available(cpu: i64, mem: i64, reserved_nano: i64, used: f64) -> (f64, f64) {
+    let quarters = ((cpu * 1_000_000_000 - reserved_nano).max(0) / 250_000_000).min(16);
+    let memory_quarters = ((mem - used.ceil() as i64 - 1280).max(0) / 256).min(32);
+    (quarters as f64 / 4., memory_quarters as f64 / 4.)
 }
 async fn capacity() -> Result<Capacity> {
     let raw = docker(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).await?;
@@ -54,7 +60,9 @@ async fn capacity() -> Result<Capacity> {
             ])
             .await?;
             if let Some((cores, bytes)) = raw.split_once(' ') {
-                allocated += cores.parse::<i64>().unwrap_or_default() / 1000000000;
+                allocated += cores
+                    .parse::<i64>()
+                    .map_err(|_| unavailable("Нет данных о лимите CPU"))?;
                 used +=
                     (bytes.parse::<i64>().unwrap_or_default() as f64 / 1048576. - current).max(0.);
             }
@@ -63,14 +71,16 @@ async fn capacity() -> Result<Capacity> {
     if cpu < 1 || mem < 1 {
         return Err(unavailable("Не удалось измерить ресурсы"));
     }
+    let (free_cpu, free_ram) = available(cpu, mem, allocated, used);
     Ok(Capacity {
-        cpu: (cpu - allocated).clamp(0, 4),
-        ram: ((mem - used.ceil() as i64 - 1280) / 1024).clamp(0, 8),
+        cpu: free_cpu,
+        ram: free_ram,
         cores: cpu,
         memory: mem,
         usage: (busy / cpu as f64).clamp(0., 100.),
         reserved: used.ceil() as i64,
-        load: ((busy / 100. + allocated as f64) / cpu as f64 + used / mem as f64) / 3.,
+        load: ((busy / 100. + allocated as f64 / 1_000_000_000.) / cpu as f64 + used / mem as f64)
+            / 3.,
     })
 }
 pub struct Node {
@@ -316,4 +326,16 @@ pub async fn fleet(a: &App) -> Result<Vec<V>> {
             "stats":metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}))}));
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod resource_tests {
+    use super::*;
+    #[test]
+    fn quarter_units_are_not_rounded_up() {
+        assert_eq!(available(2, 1936, 0, 39.), (2., 0.5));
+        assert_eq!(available(2, 4096, 1_750_000_000, 39.), (0.25, 2.5));
+        assert_eq!(available(2, 1936, 1_750_000_001, 401.), (0., 0.));
+        assert_eq!(available(2, 4096, 2_000_000_000, 0.), (0., 2.75));
+    }
 }

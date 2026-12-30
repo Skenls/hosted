@@ -14,7 +14,7 @@ import {
   Snowflake,
 } from 'lucide-react'
 import releases from '../releases.json'
-import { api, type Space, money, rate, blank, recommended, type Config, type Mod, type Server } from './model'
+import { api, type Space, money, rate, blank, recommended, RAM_OPTIONS, CPU_OPTIONS, ramLabel, type Config, type Mod, type Server } from './model'
 import schema from '../settings.json'
 
 function Catalog({
@@ -336,33 +336,30 @@ export function Editor({ space, server, admin, guest, curse, mods, busy, submit 
                   <span className="row">
                     {k === 'ram' ? 'Память' : 'Потоки CPU'}
                     <b>
-                      {c[k]}
-                      {k === 'ram' ? ' ГБ' : ''}
+                      {k === 'ram' ? ramLabel(c.ram) : c.cpu.toLocaleString('ru')}
                     </b>
                   </span>
-                  <input
-                    type="range"
-                    min="1"
-                    max={Math.max(1, k === 'ram' ? maxRam : maxCpu)}
+                  <select
                     value={c[k]}
                     onChange={(e) => {
-                      const value = +e.target.value
-                      patch(
-                        k === 'cpu' && !guest
-                          ? {
-                              cpu: value,
-                              ram: Math.min(
-                                c.ram,
-                                Math.max(1, ...nodes.filter((n) => n.cpu >= value).map((n) => n.ram)),
-                              ),
-                            }
-                          : { [k]: value },
-                      )
+                      const value = Number(e.target.value)
+                      if (k === 'cpu' && !guest) {
+                        const available = Math.max(0, ...nodes.filter((n) => n.cpu >= value).map((n) => n.ram))
+                        const ram = RAM_OPTIONS.filter((r) => r <= Math.min(c.ram, available)).at(-1) ?? c.ram
+                        patch({ cpu: value, ram })
+                      } else patch({ [k]: value })
                     }}
-                  />
+                  >
+                    {(k === 'ram' ? RAM_OPTIONS : CPU_OPTIONS).map((v) => (
+                      <option key={v} value={v} disabled={v > (k === 'ram' ? maxRam : maxCpu)}>
+                        {k === 'ram' ? ramLabel(v) : v.toLocaleString('ru')}
+                      </option>
+                    ))}
+                  </select>
                 </label>
               ))}
             </div>
+            {c.ram < 1 && <p>256 и 512 МБ подходят не всем версиям Minecraft. Новым и модовым сборкам может потребоваться больше памяти.</p>}
             {!fits && (
               <p role="alert">
                 {maxCpu

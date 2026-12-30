@@ -29,6 +29,7 @@ import {
   api,
   money,
   rate,
+  ramLabel,
   local,
   type Config,
   type Layout,
@@ -427,7 +428,7 @@ function App() {
                       {server.loader} {server.version}
                     </b>
                     <small>
-                      {server.cpu} CPU / {server.ram} ГБ
+                      {server.cpu} CPU / {ramLabel(server.ram)}
                     </small>
                   </div>
                   {server.direct && server.stats.transfer && (
