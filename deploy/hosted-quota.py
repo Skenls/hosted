@@ -15,6 +15,21 @@ def run(*args):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, text=True).stdout.strip()
 
 
+def reserve(image):
+    # Loop zeroout/TRIM can punch holes in a previously preallocated image.
+    # Repair allocation without writing into existing filesystem data.
+    with image.open('r+b') as f:
+        stat = os.fstat(f.fileno())
+        missing = max(0, SIZE - stat.st_blocks * 512)
+        if missing:
+            disk = os.fstatvfs(f.fileno())
+            if disk.f_bavail * disk.f_frsize < missing + RESERVE:
+                return 'full'
+            os.posix_fallocate(f.fileno(), 0, SIZE)
+            os.fsync(f.fileno())
+        return 'ready' if os.fstat(f.fileno()).st_blocks * 512 >= SIZE else 'error'
+
+
 def handle(action, owner):
     if action not in ('status', 'ensure', 'release') or not re.fullmatch('[1-9][0-9]{0,18}', owner):
         return 'error'
@@ -35,18 +50,24 @@ def handle(action, owner):
             with temp.open('xb') as f:
                 os.posix_fallocate(f.fileno(), 0, SIZE)
                 os.fsync(f.fileno())
-            run('mkfs.ext4', '-q', '-m', '0', '-E', 'nodiscard', temp)
-            if temp.stat().st_blocks * 512 < SIZE:
-                return 'error'
+            run('mkfs.ext4', '-q', '-m', '0', '-E',
+                'nodiscard,lazy_itable_init=0,lazy_journal_init=0', temp)
+            result = reserve(temp)
+            if result != 'ready':
+                return result
             temp.rename(image)
         finally:
             temp.unlink(missing_ok=True)
-    if not image.is_file() or image.stat().st_size != SIZE or image.stat().st_blocks * 512 < SIZE:
+    if not image.is_file() or image.stat().st_size != SIZE:
         return 'error'
     if not target.is_mount():
         target.mkdir(mode=0o700, exist_ok=True)
         if any(target.iterdir()):
             return 'error'
+        if action != 'release':
+            result = reserve(image)
+            if result != 'ready':
+                return result
         run('mount', '-t', 'ext4', '-o', 'loop,nosuid,nodev,nodiscard', image, target)
     source = run('findmnt', '-n', '-o', 'SOURCE', '--mountpoint', target)
     if not re.fullmatch('/dev/loop[0-9]+',source) or run('losetup','-n','-O','BACK-FILE',source) != str(image):
@@ -58,7 +79,11 @@ def handle(action, owner):
         target.rmdir()
         image.unlink()
         return 'absent'
-    return 'ready'
+    # Disable discard only on our verified loop device, including explicit fstrim.
+    discard = Path('/sys/block') / Path(source).name / 'queue/discard_max_bytes'
+    if discard.read_text().strip() != '0':
+        discard.write_text('0\n')
+    return reserve(image)
 
 
 class Request(socketserver.StreamRequestHandler):
