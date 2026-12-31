@@ -120,13 +120,13 @@ pub async fn read(a: &App, id: i64) -> Result<(i64, Config)> {
     Ok((owner, c))
 }
 pub async fn update(a: &App, id: i64, c: &Config) -> Result<()> {
-    storage::stage(id, c).await?;
+    quota::operation(a, id, c, "stage").await?;
     sqlx::query("UPDATE servers SET config=? WHERE id=?")
         .bind(json!(c).to_string())
         .bind(id)
         .execute(&a.db)
         .await?;
-    storage::prune(id, c).await
+    quota::operation(a, id, c, "prune").await
 }
 #[derive(Deserialize)]
 pub struct Save {
@@ -228,7 +228,7 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
             .bind(tier)
             .execute(&mut *tx)
             .await?;
-        storage::create(id, &c).await?;
+        quota::operation(&a, id, &c, "create").await?;
         tx.commit().await?;
         id
     };
@@ -438,7 +438,7 @@ pub async fn control(
     match action.as_str() {
         "start" if op.eula => {
             storage::ready(&a, owner).await?;
-            storage::checked(id, &c).await?;
+            quota::operation(&a, id, &c, "check").await?;
             billing::funds(&a, owner, 1).await?;
             let n = cluster::select(&a, Some(id), &c, true).await?;
             if n.id != 0
@@ -471,7 +471,7 @@ pub async fn control(
             transfer::close(&a, id).await;
             billing::meter(&a, id, false).await?;
             if action == "delete" {
-                storage::remove(id, &c).await?;
+                quota::operation(&a, id, &c, "remove").await?;
                 sqlx::query("DELETE FROM servers WHERE id=?")
                     .bind(id)
                     .execute(&a.db)

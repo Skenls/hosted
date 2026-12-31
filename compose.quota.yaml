@@ -1,0 +1,6 @@
+services:
+  worker:
+    environment:
+      HOSTED_QUOTA_SOCKET: /srv/hosted-accounts/.quota.sock
+    volumes:
+      - /srv/hosted-accounts:/srv/hosted-accounts:rslave

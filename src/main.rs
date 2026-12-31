@@ -21,6 +21,7 @@ mod cluster;
 mod game;
 mod migration;
 mod ports;
+mod quota;
 mod storage;
 mod transfer;
 

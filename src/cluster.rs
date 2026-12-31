@@ -379,21 +379,27 @@ impl Node {
             return game::execute(id, action, c).await;
         }
         if matches!(action, "start" | "resume" | "prepare" | "verify") {
-            let cfg = c.ok_or_else(denied)?;
-            let dir = storage::checked(id, cfg).await?;
-            let proof = uid();
-            let marker = format!("{dir}/.probe-{proof}");
-            fs::write(&marker, b"").await?;
-            let response = self
-                .request(a, &format!("{id}/probe-{proof}"))
-                .json(&cfg)
-                .send()
-                .await;
-            fs::remove_file(marker).await?;
-            if !response.is_ok_and(|r| r.status().is_success()) {
-                return Err(unavailable(
-                    "Узел не подтвердил доступ к общему разделу аккаунта",
-                ));
+            if let Some(storage) = quota::node_id()? {
+                if storage != self.id {
+                    return Err(bad("Ядро закреплено за узлом хранения"));
+                }
+            } else {
+                let cfg = c.ok_or_else(denied)?;
+                let dir = storage::checked(id, cfg).await?;
+                let proof = uid();
+                let marker = format!("{dir}/.probe-{proof}");
+                fs::write(&marker, b"").await?;
+                let response = self
+                    .request(a, &format!("{id}/probe-{proof}"))
+                    .json(&cfg)
+                    .send()
+                    .await;
+                fs::remove_file(marker).await?;
+                if !response.is_ok_and(|r| r.status().is_success()) {
+                    return Err(unavailable(
+                        "Узел не подтвердил доступ к общему разделу аккаунта",
+                    ));
+                }
             }
         }
         let req = self.request(a, &format!("{id}/{action}")).json(&c);
@@ -445,7 +451,12 @@ pub async fn nodes(a: &App) -> Result<Vec<Node>> {
 }
 pub async fn refresh(a: &Shared) -> Result<()> {
     let mut jobs = tokio::task::JoinSet::new();
-    for n in nodes(a).await?.into_iter().filter(|n| n.enabled) {
+    let storage = quota::node_id()?;
+    for n in nodes(a)
+        .await?
+        .into_iter()
+        .filter(|n| n.enabled && storage.is_none_or(|id| id == n.id))
+    {
         let a = a.clone();
         jobs.spawn(async move { (n.id, n.capacity(&a).await) });
     }
@@ -555,6 +566,9 @@ async fn agent(
             c.settings.insert("ACCEPTS_TRANSFERS".into(), json!(true));
         }
     }
+    if let Some(op) = action.strip_prefix("storage-") {
+        return quota::handle(id, c.as_ref().ok_or_else(denied)?, op).await;
+    }
     if let Some(proof) = action.strip_prefix("probe-") {
         let dir = storage::checked(id, c.as_ref().ok_or_else(denied)?).await?;
         if proof.len() != 32
@@ -573,6 +587,11 @@ pub fn worker(key: String) -> Router {
         .route(
             "/worker/capacity",
             post(|| async { capacity().await.map(Json) }),
+        )
+        .route("/worker/quota/{owner}", post(quota::report))
+        .route(
+            "/worker/mod/{owner}/{id}/{token}/{file}",
+            post(quota::receive),
         )
         .route("/worker/archive/{id}/{token}", post(migration::archive))
         .route("/worker/{id}/{action}", post(agent))

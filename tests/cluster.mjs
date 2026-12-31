@@ -7,6 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import schema from '../web/settings.json' with { type: 'json' }
 mkdirSync('.cache', { recursive: true })
+const remoteStorage = process.env.TEST_STORAGE_NODE === '1'
 const processes = []
 function start(port, cores, extra) {
   const cwd = resolve(mkdtempSync('.cache/node-'))
@@ -53,7 +54,7 @@ async function post(path, data, status = 200) {
   return result
 }
 try {
-  const panel = start(19283, 2, {})
+  const panel = start(19283, 2, remoteStorage ? { HOSTED_STORAGE_NODE: '2', HOSTED_STORAGE: '' } : {})
   const key = crypto.randomUUID()
   const busy = start(19285, 6, { WORKER_KEY: key })
   const worker = start(19284, 6, { WORKER_KEY: key })
@@ -71,8 +72,14 @@ try {
   db.prepare('INSERT INTO nodes(url,secret) VALUES(?,?)').run(url, key)
   await post('nodes', { id: 0, enabled: false })
   const space = await post('workspace')
-  assert.equal(space.nodes[1].capacity.cpu, 2)
-  assert(space.nodes[1].capacity.load > space.nodes[2].capacity.load)
+  if (remoteStorage) {
+    assert.equal(space.nodes[1].capacity, null)
+    assert.equal(space.disk.used, 0)
+    assert.equal((await fetch(url + '/worker/quota/1', { method: 'POST' })).status, 403)
+  } else {
+    assert.equal(space.nodes[1].capacity.cpu, 2)
+    assert(space.nodes[1].capacity.load > space.nodes[2].capacity.load)
+  }
   assert(!JSON.stringify(space).includes(key))
   const config = {
     cover: 1,
@@ -89,6 +96,16 @@ try {
   const save = { owner: 1, config }
   await post('servers', save, 400)
   db.exec('INSERT INTO wallets(owner,cents) VALUES(1,2700)')
+  if (remoteStorage) {
+    const used = storage(worker).HOSTED_STORAGE + '/1/used'
+    writeFileSync(used, '5000000000')
+    await post('servers', save, 400)
+    assert.equal((await post('workspace')).users[0].balance, 2700)
+    unlinkSync(used)
+    const temp = await post('servers', save)
+    await post('servers/' + temp.id + '/delete', {})
+    db.exec('UPDATE wallets SET cents=2700 WHERE owner=1')
+  }
   const { id } = await post('servers', save)
   assert.equal((await post('workspace')).users[0].balance, 1700)
   config.loader = 'Fabric'

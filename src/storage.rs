@@ -57,8 +57,11 @@ pub async fn physical() -> Result<u64> {
         .map(|r| r.3)
         .map_err(|_| unavailable("Нет данных о диске узла"))
 }
-async fn usage(owner: i64) -> Result<(u64, u64)> {
+pub async fn usage(owner: i64) -> Result<(u64, u64)> {
     let path = root(owner)?;
+    if !quota::allocator("status", owner).await? {
+        return Ok((0, LIMIT));
+    }
     let (kind, size, used, free, target) = df(&path).await?;
     if !matches!(kind.as_str(), "ext4" | "nfs4")
         || target != path
@@ -83,7 +86,7 @@ pub async fn report(a: &App, owner: i64) -> Result<V> {
             json!({"error":"Старые тома требуют экспорта и импорта в раздел 5 ГБ. Рост заблокирован"}),
         );
     }
-    Ok(match usage(owner).await {
+    Ok(match quota::usage(a, owner).await {
         Ok((used, free)) => {
             json!({"used":used,"limit":LIMIT,"free":free,"warning":free<500_000_000})
         }
@@ -101,12 +104,13 @@ pub async fn ready(a: &App, owner: i64) -> Result<()> {
     Ok(())
 }
 fn path(id: i64, c: &Config) -> Result<String> {
-    let token = c
-        .storage
-        .as_ref()
+    location(id, c.owner, c.storage.as_deref())
+}
+fn location(id: i64, owner: i64, token: Option<&str>) -> Result<String> {
+    let token = token
         .filter(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or_else(unsupported)?;
-    Ok(format!("{}/{id}-{token}", root(c.owner)?))
+    Ok(format!("{}/{id}-{token}", root(owner)?))
 }
 pub async fn checked(id: i64, c: &Config) -> Result<String> {
     let p = path(id, c)?;
@@ -123,26 +127,48 @@ pub async fn checked(id: i64, c: &Config) -> Result<String> {
     }
     Ok(p)
 }
-pub async fn create(id: i64, c: &Config) -> Result<()> {
-    let p = path(id, c)?;
+pub async fn mkdir(id: i64, c: &Config) -> Result<()> {
+    let dir = path(id, c)?;
+    if !quota::allocator("ensure", c.owner).await? {
+        return Err(unsupported());
+    }
     if usage(c.owner).await?.1 < SAVE {
         return Err(full());
     }
-    fs::create_dir(&p).await?;
+    fs::create_dir(&dir).await?;
     let result = async {
-        fs::create_dir(format!("{p}/world")).await?;
-        fs::create_dir(format!("{p}/mods")).await?;
-        stage(id, c).await
+        fs::create_dir(format!("{dir}/world")).await?;
+        fs::create_dir(format!("{dir}/mods")).await?;
+        Ok(())
     }
     .await;
     if result.is_err() {
-        let _ = fs::remove_dir_all(&p).await;
+        let _ = remove(id, c).await;
+    }
+    result
+}
+pub async fn create(id: i64, c: &Config) -> Result<()> {
+    mkdir(id, c).await?;
+    let result = stage(id, c).await;
+    if result.is_err() {
+        let _ = remove(id, c).await;
     }
     result
 }
 pub async fn upload(id: i64, c: &Config, file: &str, body: &[u8]) -> Result<()> {
-    let dir = checked(id, c).await?;
-    if usage(c.owner).await?.1 < body.len() as u64 + SAVE {
+    checked(id, c).await?;
+    put(
+        id,
+        c.owner,
+        c.storage.as_deref().ok_or_else(unsupported)?,
+        file,
+        body,
+    )
+    .await
+}
+pub async fn put(id: i64, owner: i64, token: &str, file: &str, body: &[u8]) -> Result<()> {
+    let dir = location(id, owner, Some(token))?;
+    if usage(owner).await?.1 < body.len() as u64 + SAVE {
         return Err(full());
     }
     let tmp = format!("{dir}/{}", uid());
@@ -177,7 +203,7 @@ pub async fn stage(id: i64, c: &Config) -> Result<()> {
     Ok(())
 }
 pub async fn prune(id: i64, c: &Config) -> Result<()> {
-    let dir = format!("{}/mods", path(id, c)?);
+    let dir = format!("{}/mods", checked(id, c).await?);
     let mut files = fs::read_dir(&dir).await?;
     while let Some(file) = files.next_entry().await? {
         if !c
@@ -199,5 +225,6 @@ pub async fn remove(id: i64, c: &Config) -> Result<()> {
     if fs::try_exists(&p).await? {
         fs::remove_dir_all(p).await?;
     }
+    quota::allocator("release", c.owner).await?;
     Ok(())
 }

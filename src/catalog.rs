@@ -91,7 +91,7 @@ pub struct Mod {
     #[serde(default)]
     pub file: String,
 }
-fn filename(data: &[u8]) -> Result<String> {
+pub fn filename(data: &[u8]) -> Result<String> {
     if data.len() > LIMIT || !data.starts_with(b"PK\x03\x04") {
         return Err(bad("Нужен JAR до 64 МБ"));
     }
@@ -265,7 +265,7 @@ pub async fn upload(
     if config.mods.iter().any(|m| m.file == file) {
         return Err(bad("Этот файл уже добавлен"));
     }
-    storage::upload(id, &config, &file, &body).await?;
+    quota::upload(&a, id, &config, &file, &body).await?;
     config.mods.push(Mod {
         source: "JAR".into(),
         key: uid(),

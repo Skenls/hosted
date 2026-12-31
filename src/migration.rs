@@ -155,6 +155,11 @@ pub async fn enqueue(State(a): State<Shared>, h: HeaderMap, Json(m): Json<Move>)
     if !auth(&a, &h).await?.admin {
         return Err(denied());
     }
+    if quota::node_id()?.is_some() {
+        return Err(bad(
+            "Для переноса на другой узел подключите общее хранилище",
+        ));
+    }
     if m.source == m.target {
         return Err(bad("Выберите другой узел"));
     }
@@ -214,7 +219,7 @@ impl Job {
         if phase == "queued" {
             let (owner, c) = game::read(a, id).await?;
             storage::ready(a, owner).await?;
-            storage::checked(id, &c).await?;
+            quota::operation(a, id, &c, "check").await?;
             self.target.command(a, id, "verify", Some(&c)).await?;
             self.op(a, &self.target, "empty").await?;
             let guard = a.lock.lock().await;
