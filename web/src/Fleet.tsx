@@ -211,7 +211,7 @@ export function Fleet({ space, offline, refresh, connect }: Props) {
                         .join('')
                     : w.stats.cpu != null
                       ? (w.stats.cpu / w.cpu).toFixed(1) + '% CPU · ' + gb(w.stats.memory || 0) + ' ГБ'
-                      : 'Порт ' + (25564 + w.id)}
+                      : 'Порт ' + w.port}
                 </small>
               </div>
               {w.error && w.phase !== 'failed' ? (

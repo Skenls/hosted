@@ -2,4 +2,5 @@
 services:
   panel:
     volumes: !override
+      - /srv/hosted-accounts:/srv/hosted-accounts
       - ./data:/panel/data

@@ -120,7 +120,8 @@ async fn serve(mut s: TcpStream, host: String, port: u16, info: Arc<Vec<u8>>) ->
 pub type Listeners = Mutex<HashMap<i64, tokio::task::JoinHandle<()>>>;
 pub async fn close(a: &App, id: i64) {
     if let Some(task) = a.listeners.lock().await.remove(&id) {
-        task.abort()
+        task.abort();
+        let _ = task.await;
     }
 }
 async fn fetch_status(host: &str, port: u16) -> Option<Arc<Vec<u8>>> {
@@ -131,7 +132,7 @@ async fn fetch_status(host: &str, port: u16) -> Option<Arc<Vec<u8>>> {
         .map(Arc::new)
 }
 async fn listen(listener: TcpListener, host: String, port: u16, mut info: Arc<Vec<u8>>) {
-    let limit = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut connections = tokio::task::JoinSet::new();
     loop {
         let until = tokio::time::sleep(Duration::from_secs(5));
         tokio::pin!(until);
@@ -140,10 +141,10 @@ async fn listen(listener: TcpListener, host: String, port: u16, mut info: Arc<Ve
             _=&mut until=>break,
             res=listener.accept()=>{
                 let Ok((s,_))=res else{return};
-                let Ok(permit)=limit.clone().try_acquire_owned()else{continue};
+                while connections.try_join_next().is_some() {}
+                if connections.len()>=64 {continue;}
                 let connection=serve(s,host.clone(),port,info.clone());
-                tokio::spawn(async move{
-                    let _guard=permit;
+                connections.spawn(async move{
                     let _=tokio::time::timeout(Duration::from_secs(8),connection).await;
                 });
             }
@@ -155,8 +156,7 @@ async fn listen(listener: TcpListener, host: String, port: u16, mut info: Arc<Ve
         info = next;
     }
 }
-pub async fn open(a: &App, id: i64, host: String) -> bool {
-    let port = (25564 + id) as u16;
+pub async fn open(a: &App, id: i64, host: String, port: u16) -> bool {
     let bind = env::var("TRANSFER_BIND").unwrap_or_default();
     if bind.is_empty() {
         return false;

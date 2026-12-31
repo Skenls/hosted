@@ -20,6 +20,8 @@ mod catalog;
 mod cluster;
 mod game;
 mod migration;
+mod ports;
+mod storage;
 mod transfer;
 
 struct App {
@@ -323,8 +325,8 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
         .ok_or_else(denied)?
         .get::<String, _>(4);
     let users:Vec<_>=rows.iter().map(|r|json!({"id":r.get::<i64,_>(0),"login":r.get::<String,_>(1),"admin":r.get::<bool,_>(2),"blocked":r.get::<bool,_>(3),"count":r.get::<i64,_>(5),"balance":r.get::<i64,_>(6)})).collect();
-    let servers: Vec<(i64,String,Option<i64>,i64,String)> =
- sqlx::query_as("SELECT s.id,config,node,tier,coalesce(url,'') FROM servers s JOIN placement ON server=s.id LEFT JOIN nodes n ON node=n.id WHERE owner=? ORDER BY s.id")
+    let servers: Vec<(i64,String,Option<i64>,i64,String,i64)> =
+ sqlx::query_as("SELECT s.id,config,node,tier,coalesce(url,''),port FROM servers s JOIN placement ON server=s.id LEFT JOIN nodes n ON node=n.id WHERE owner=? ORDER BY s.id")
             .bind(owner)
             .fetch_all(&a.db)
             .await?;
@@ -336,10 +338,11 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
     } else {
         Vec::new()
     };
+    let disk = storage::report(&a, owner).await?;
     let metrics = a.metrics.lock().await;
     let items: Vec<_> = servers
         .into_iter()
-        .map(|(id, s, node, tier, url)| {
+        .map(|(id, s, node, tier, url, port)| {
             let mut v: V = serde_json::from_str(&s).unwrap();
             v["id"] = json!(id);
             if v["settings"]["ONLINE_MODE"].is_null() {
@@ -351,13 +354,13 @@ async fn workspace(State(a): State<Shared>, h: HeaderMap, Query(q): Query<Worksp
                 let host = reqwest::Url::parse(&url).unwrap();
                 v["direct"] = json!(host.host_str());
             }
-            v["port"] = json!(25564 + id);
+            v["port"] = json!(port);
             v["stats"] = metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}));
             v
         })
         .collect();
     Ok(Json(
-        json!({"fleet":fleet,"nodes":nodes,"versions":versions,"billing":billing::enabled(),"bank":billing::configured(),"pending":pending,"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
+        json!({"disk":disk,"fleet":fleet,"nodes":nodes,"versions":versions,"billing":billing::enabled(),"bank":billing::configured(),"pending":pending,"me":me.id,"owner":owner,"users":users,"layout":serde_json::from_str::<V>(&layout).unwrap(),"servers":items,"curse":catalog::has_key()}),
     ))
 }
 #[derive(Serialize, Deserialize)]
@@ -436,9 +439,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .foreign_keys(true),
     )
     .await?;
-    sqlx::raw_sql(include_str!("schema.sql"))
-        .execute(&db)
-        .await?;
+    ports::init(&db).await?;
     let sessions =
         redis::Client::open(env::var("REDIS_URL").unwrap_or("redis://127.0.0.1:6381".into()))?
             .get_connection_manager()

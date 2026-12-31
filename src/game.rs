@@ -3,6 +3,12 @@ use tokio::process::Command;
 
 #[derive(Serialize, Deserialize)]
 pub struct Config {
+    #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
+    pub owner: i64,
+    #[serde(default)]
+    pub storage: Option<String>,
     name: String,
     cover: u8,
     pub loader: String,
@@ -98,25 +104,29 @@ fn validate(c: &Config) -> Result<()> {
     Ok(())
 }
 pub async fn read(a: &App, id: i64) -> Result<(i64, Config)> {
-    let (owner, data): (i64, String) =
-        sqlx::query_as("SELECT owner,config FROM servers WHERE id=?")
+    let (owner, data, port, storage): (i64, String, i64, Option<String>) =
+        sqlx::query_as("SELECT owner,config,port,storage FROM servers WHERE id=?")
             .bind(id)
             .fetch_one(&a.db)
             .await?;
     let mut c: Config =
         serde_json::from_str(&data).map_err(|_| bad("Не удалось прочитать конфигурацию"))?;
+    c.port = port as u16;
+    c.owner = owner;
+    c.storage = storage;
     c.settings
         .entry("ONLINE_MODE".into())
         .or_insert(json!(true));
     Ok((owner, c))
 }
 pub async fn update(a: &App, id: i64, c: &Config) -> Result<()> {
+    storage::stage(id, c).await?;
     sqlx::query("UPDATE servers SET config=? WHERE id=?")
         .bind(json!(c).to_string())
         .bind(id)
         .execute(&a.db)
         .await?;
-    Ok(())
+    storage::prune(id, c).await
 }
 #[derive(Deserialize)]
 pub struct Save {
@@ -126,9 +136,13 @@ pub struct Save {
 }
 pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>) -> Result {
     let mut c = input.config;
+    c.owner = input.owner;
+    c.port = 0;
+    c.storage = None;
     let me = auth(&a, &h).await?;
     me.access(input.owner)?;
     validate(&c)?;
+    storage::ready(&a, input.owner).await?;
     if !a.versions.lock().await["releases"]
         .as_array()
         .unwrap()
@@ -148,6 +162,8 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
             return Err(denied());
         }
         snapshot = Some(json!(old));
+        c.port = old.port;
+        c.storage = old.storage.clone();
         if old.loader != c.loader
             || old.version != c.version
             || [
@@ -194,10 +210,14 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
         update(&a, id, &c).await?;
         id
     } else {
-        let mut tx = a.db.begin().await?;
+        let mut tx = a.db.begin_with("BEGIN IMMEDIATE").await?;
+        c.port = ports::allocate(&mut tx).await?;
+        c.storage = Some(uid());
         let tier = billing::tier(&c);
         billing::charge(&mut tx, input.owner, tier).await?;
-        let id = sqlx::query("INSERT INTO servers(owner,config) VALUES(?,?)")
+        let id = sqlx::query("INSERT INTO servers(port,storage,owner,config) VALUES(?,?,?,?)")
+            .bind(c.port as i64)
+            .bind(&c.storage)
             .bind(input.owner)
             .bind(json!(c).to_string())
             .execute(&mut *tx)
@@ -208,6 +228,7 @@ pub async fn save(State(a): State<Shared>, h: HeaderMap, Json(input): Json<Save>
             .bind(tier)
             .execute(&mut *tx)
             .await?;
+        storage::create(id, &c).await?;
         tx.commit().await?;
         id
     };
@@ -279,17 +300,9 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
     {
         docker(&["network", "create", &net]).await?;
     }
-    let local = format!("data/mods/{id}");
-    if fs::try_exists(&local).await? {
-        fs::remove_dir_all(&local).await?
-    }
-    fs::create_dir_all(&local).await?;
-    for m in &c.mods {
-        fs::copy(
-            format!("data/cache/{}", m.file),
-            format!("{local}/{}", m.file),
-        )
-        .await?;
+    let local = storage::checked(id, c).await?;
+    if c.port < 1024 {
+        return Err(bad("Неверный игровой порт"));
     }
     let root = env::var("HOST_DATA").unwrap_or(
         fs::canonicalize("data")
@@ -297,12 +310,12 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
             .to_string_lossy()
             .to_string(),
     );
-    let volume = format!("{n}-{}-{}:/data", c.loader, c.version);
-    let mount = format!("{root}/mods/{id}:/mods:ro");
+    let volume = format!("type=bind,src={local}/world,dst=/data,bind-recursive=disabled");
+    let mount = format!("type=bind,src={local}/mods,dst=/mods,readonly,bind-recursive=disabled");
     let port = format!(
         "{}:{}:25565",
         env::var("GAME_BIND").unwrap_or("127.0.0.1".into()),
-        25564 + id
+        c.port
     );
     let memory = format!(
         "{}m",
@@ -333,14 +346,20 @@ async fn launch(id: i64, c: &Config, create_only: bool) -> Result<()> {
         "max-file=2",
         "-p",
         &port,
-        "-v",
+        "--read-only",
+        "--tmpfs",
+        "/tmp:rw,nosuid,nodev,size=128m",
+        "--mount",
         &volume,
-        "-v",
+        "--mount",
         &mount,
     ];
     let swap_limit = swap.map(|(_, total)| format!("{total}m"));
     if let Some(limit) = &swap_limit {
         args.extend(["--memory-swap", limit]);
+    }
+    if swap_limit.is_none() {
+        args.extend(["--memory-swap", &memory]);
     }
     if !create_only {
         args.push("-d");
@@ -418,8 +437,17 @@ pub async fn control(
     let node = cluster::assigned(&a, id).await?;
     match action.as_str() {
         "start" if op.eula => {
+            storage::ready(&a, owner).await?;
+            storage::checked(id, &c).await?;
             billing::funds(&a, owner, 1).await?;
             let n = cluster::select(&a, Some(id), &c, true).await?;
+            if n.id != 0
+                && transfers(&c.version)
+                && env::var("TRANSFER_BIND").is_ok_and(|v| !v.is_empty())
+                && !ports::free(c.port)
+            {
+                return Err(bad("Игровой порт занят на панели"));
+            }
             sqlx::query("UPDATE placement SET node=?, generation=generation+1 WHERE server=?")
                 .bind(n.id)
                 .bind(id)
@@ -443,6 +471,7 @@ pub async fn control(
             transfer::close(&a, id).await;
             billing::meter(&a, id, false).await?;
             if action == "delete" {
+                storage::remove(id, &c).await?;
                 sqlx::query("DELETE FROM servers WHERE id=?")
                     .bind(id)
                     .execute(&a.db)
@@ -465,19 +494,39 @@ fn version(s: &str) -> (u32, u32, u32) {
 pub fn transfers(s: &str) -> bool {
     version(s) >= (1, 20, 5)
 }
-static SWAP_START_LOCK: Mutex<()> = Mutex::const_new(());
+static START_LOCK: Mutex<()> = Mutex::const_new(());
 pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
-    let _guard = if cluster::swap_enabled() && matches!(action, "start" | "resume" | "prepare") {
-        Some(SWAP_START_LOCK.lock().await)
+    let _guard = if matches!(action, "start" | "resume" | "prepare" | "delete" | "stop") {
+        Some(START_LOCK.lock().await)
     } else {
         None
     };
     let n = name(id);
+    if matches!(action, "start" | "resume" | "prepare") {
+        let cfg = c.ok_or_else(denied)?;
+        validate(cfg)?;
+        storage::checked(id, cfg).await?;
+        if !ports::free(cfg.port) {
+            return Err(bad("Игровой порт занят на узле"));
+        }
+        if cfg.port < 1024 {
+            return Err(bad("Неверный игровой порт"));
+        }
+        if !migration::volumes(id).await?.is_empty() {
+            return Err(bad("Сначала перенесите старые тома в раздел аккаунта"));
+        }
+    }
     match action {
         "sample" => return sample(id).await,
+        "flush" => {
+            docker(&["exec", &n, "rcon-cli", "save-all", "flush"]).await?;
+        }
         "off" => local_off(id).await?,
         "stop" => {
             docker(&["stop", &n]).await?;
+        }
+        "verify" => {
+            storage::checked(id, c.ok_or_else(denied)?).await?;
         }
         "prepare" => {
             if !status(id).await?.is_empty() {
@@ -486,7 +535,10 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
             launch(id, c.ok_or_else(denied)?, true).await?;
         }
         "resume" => {
-            cluster::check_resume(&n).await?;
+            let cfg = c.ok_or_else(denied)?;
+            validate(cfg)?;
+            let path = storage::checked(id, cfg).await?;
+            cluster::check_resume(&n, cfg, &path).await?;
             docker(&["start", &n]).await?;
         }
         "start" | "delete" => {
@@ -510,6 +562,14 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
                 for volume in migration::volumes(id).await? {
                     docker(&["volume", "rm", &volume]).await?;
                 }
+                if !status(id).await?.is_empty()
+                    || !migration::volumes(id).await?.is_empty()
+                    || !docker(&["network", "ls", "--filter", &format!("name=^{net}$"), "-q"])
+                        .await?
+                        .is_empty()
+                {
+                    return Err(unavailable("Не подтверждено удаление ресурсов ядра"));
+                }
                 let mods = format!("data/mods/{id}");
                 if fs::try_exists(&mods).await? {
                     fs::remove_dir_all(mods).await?;
@@ -522,7 +582,7 @@ pub async fn execute(id: i64, action: &str, c: Option<&Config>) -> Result<V> {
         }
         _ => return Err(denied()),
     }
-    Ok(json!({"ok":true}))
+    Ok(json!({"ok":true,"removed":action=="delete","port":c.map(|x|x.port)}))
 }
 pub fn memory_mb(s: &str) -> f64 {
     let raw = s.split('/').next().unwrap_or("").trim();
@@ -592,8 +652,21 @@ async fn monitor(a: Shared, id: i64, generation: i64) -> Result<()> {
         n.command(&a, id, "stop", None).await?;
         stats = json!({"state":"off"});
     }
-    if stats["state"] == "on" && n.id != 0 && transfers(&read(&a, id).await?.1.version) {
-        stats["transfer"] = json!(transfer::open(&a, id, n.host()).await);
+    let (owner, c) = read(&a, id).await?;
+    if stats["state"] == "on"
+        && c.storage.is_some()
+        && storage::report(&a, owner).await?["warning"] == true
+    {
+        let saved = a
+            .metrics
+            .lock()
+            .await
+            .get(&id)
+            .is_some_and(|s| s["flushRequested"] == true);
+        stats["flushRequested"] = json!(saved || n.command(&a, id, "flush", None).await.is_ok());
+    }
+    if stats["state"] == "on" && n.id != 0 && transfers(&c.version) {
+        stats["transfer"] = json!(transfer::open(&a, id, n.host(), c.port).await);
     } else {
         transfer::close(&a, id).await;
     }
@@ -633,6 +706,9 @@ mod tests {
             .map(|(key, spec)| (key.clone(), spec[1].clone()))
             .collect();
         Config {
+            owner: 1,
+            port: 25565,
+            storage: None,
             name: "Тайга".into(),
             cover: 0,
             version: "1.21.1".into(),

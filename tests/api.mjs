@@ -1,6 +1,9 @@
+import { storage } from './storage.mjs'
+import { DatabaseSync } from 'node:sqlite'
+import { createServer } from 'node:net'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
+import { unlinkSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import schema from '../web/settings.json' with { type: 'json' }
@@ -15,19 +18,23 @@ writeFileSync(
 case "$1" in
  info) echo '8 16746020864' ;;
  run) printf '%s\\n' "$@" > arguments; touch running ;;
- ps) if test -f running; then echo running; fi ;;
+ ps) if test "$2" = -a && test -f running; then echo running; fi ;;
  exec) echo 'There are 3 of a max of 20 players online: One, Two, Three' ;;
- stats) echo '12.30% 1.5GiB / 3GiB' ;;
+ volume) if test -f fail; then exit 1;fi ;;
+ stats) if test "$5" = hosted-mc-1; then echo '12.30% 1.5GiB / 3GiB';else echo 'example 12.30% 1.5GiB / 3GiB';fi ;;
  stop) unlink running ;;
 esac
 `,
   { mode: 0o700 },
 )
+const sandbox = storage(cwd)
+const occupied = createServer()
 const proc = spawn(resolve('target/debug/hosted'), [], {
   cwd,
   env: {
     ...process.env,
-    PATH: resolve(cwd) + ':' + process.env.PATH,
+    ...sandbox,
+    GAME_PORT_RANGE: '25565-25567',
     BIND: bind,
     REDIS_URL: 'redis://127.0.0.1:6381/14',
     CURSEFORGE_API_KEY: '',
@@ -51,7 +58,7 @@ async function call(path, cookie = '', data, status = 200) {
     body: raw ? data : JSON.stringify(data),
   })
   const body = await response.json()
-  assert.equal(response.status, status, path + ' ' + (body.error || ''))
+  assert([status].flat().includes(response.status), response.status + ' ' + path + ' ' + (body.error || ''))
   return path.startsWith('auth/') ? response.headers.get('set-cookie')?.split(';')[0] : body
 }
 try {
@@ -164,12 +171,56 @@ try {
     await delay(250)
   }
   await call('servers/' + id + '/stop', admin, {})
+  const list = () => call('workspace', user)
+  assert.equal((await list()).servers[0].port, 25565)
+  const used = sandbox.HOSTED_STORAGE + '/2/used'
+  writeFileSync(used, '5000000000')
+  assert.equal((await list()).disk.warning, true)
+  await Promise.all([
+    call('servers', user, payload, 400),
+    call('servers/' + id + '/start', user, { eula: true }, 400),
+    call('upload/' + id + '?title=test.jar', admin, Buffer.from('PK\x03\x04'), 400),
+  ])
+  unlinkSync(used)
+  const db = new DatabaseSync(cwd + '/data/hosted.db')
+  const { storage: token } = db.prepare('SELECT storage FROM servers WHERE id=?').get(id)
+  const file = sandbox.HOSTED_STORAGE + '/2/' + id + '-' + token + '/world/original'
+  writeFileSync(file, 'preserved')
+  db.prepare('UPDATE servers SET storage=NULL WHERE id=?').run(id)
+  writeFileSync(used, '6000000000')
+  await call('servers/' + id + '/start', user, { eula: true }, 400)
+  await call('servers', user, payload, 400)
+  assert.equal(readFileSync(file, 'utf8'), 'preserved')
+  assert.match((await list()).disk.error, /импорта/)
+  db.prepare('UPDATE servers SET storage=? WHERE id=?').run(token, id)
+  db.close()
+  unlinkSync(used)
+  writeFileSync(cwd + '/unsupported', '')
+  await call('servers', user, payload, 400)
+  unlinkSync(cwd + '/unsupported')
+  await new Promise((resolve) => occupied.listen(25566, '127.0.0.1', resolve))
+  const results = await Promise.all([1, 2].map(() => call('servers', user, payload, [200, 400])))
+  assert.equal(results.filter((x) => x.id).length, 1)
+  assert.deepEqual(
+    (await list()).servers.map((s) => s.port),
+    [25565, 25567],
+  )
+  writeFileSync(cwd + '/fail', '')
+  await call('servers/' + id + '/delete', user, {}, 503)
+  await call('servers', user, payload, 400)
+  unlinkSync(cwd + '/fail')
+  await call('servers/' + id + '/delete', user, {})
+  const next = await call('servers', user, payload)
+  assert(next.id > id)
+  assert.equal((await list()).servers.find((s) => s.id === next.id).port, 25565)
+  await call('servers/' + next.id + '/delete', user, {})
   await call('users', admin, { ...player, id: uid, blocked: true, password: '' })
   assert.equal((await call('workspace', user)).me, undefined)
   await call('auth/login', '', player, 400)
-  await call('servers/' + id + '/delete', admin, {})
+  await call('servers/' + results.find((x) => x.id).id + '/delete', admin, {})
   assert.equal((await call('workspace?owner=2', admin)).servers.length, 0)
   console.log('Session, permissions, server, layout and validation checks passed')
 } finally {
+  occupied.close()
   proc.kill()
 }

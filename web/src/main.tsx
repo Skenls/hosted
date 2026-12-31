@@ -163,7 +163,9 @@ function App() {
     await run(async () => {
       if (guest) {
         const key = id ?? Math.max(0, ...space.servers.map((s) => s.id)) + 1
-        const s: Server = { ...config, id: key, port: 25564 + key, stats: server?.stats || { state: 'off' } }
+        let port = server?.port ?? 25565
+        while (!server && space.servers.some((s) => s.port === port)) port++
+        const s: Server = { ...config, id: key, port, stats: server?.stats || { state: 'off' } }
         demo({
           ...space,
           servers: id ? space.servers.map((x) => (x.id === id ? s : x)) : [...space.servers, s],
@@ -320,6 +322,16 @@ function App() {
             </div>
           </div>
           {offline && !guest && <p role="alert">Нет связи с панелью. Показаны последние данные.</p>}
+          {space.disk && (
+            <p role={space.disk.warning || space.disk.error ? 'alert' : undefined}>
+              {space.disk.error || (
+                <>
+                  Хранилище · {(space.disk.used / 1e9).toLocaleString('ru', { maximumFractionDigits: 2 })} / 5 ГБ
+                  {space.disk.warning && ' · Место заканчивается. Освободите место для сохранений.'}
+                </>
+              )}
+            </p>
+          )}
           <Desktop
             key={space.owner}
             space={space}

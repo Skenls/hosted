@@ -91,11 +91,14 @@ pub struct Mod {
     #[serde(default)]
     pub file: String,
 }
-pub async fn store(data: &[u8]) -> Result<String> {
+fn filename(data: &[u8]) -> Result<String> {
     if data.len() > LIMIT || !data.starts_with(b"PK\x03\x04") {
         return Err(bad("Нужен JAR до 64 МБ"));
     }
-    let file = format!("{:x}.jar", Sha256::digest(data));
+    Ok(format!("{:x}.jar", Sha256::digest(data)))
+}
+async fn store(data: &[u8]) -> Result<String> {
+    let file = filename(data)?;
     fs::create_dir_all("data/cache").await?;
     let temp = format!("data/cache/{}", uid());
     fs::write(&temp, data).await?;
@@ -248,7 +251,8 @@ pub async fn upload(
     if !auth(&a, &h).await?.admin {
         return Err(denied());
     }
-    let (_, mut config) = game::read(&a, id).await?;
+    let (owner, mut config) = game::read(&a, id).await?;
+    storage::ready(&a, owner).await?;
     game::ensure_off(&a, id).await?;
     if matches!(config.loader.as_str(), "Paper" | "Vanilla")
         || !q.title.ends_with(".jar")
@@ -257,10 +261,11 @@ pub async fn upload(
     {
         return Err(bad("Проверьте тип ядра, имя и количество модов"));
     }
-    let file = store(&body).await?;
+    let file = filename(&body)?;
     if config.mods.iter().any(|m| m.file == file) {
         return Err(bad("Этот файл уже добавлен"));
     }
+    storage::upload(id, &config, &file, &body).await?;
     config.mods.push(Mod {
         source: "JAR".into(),
         key: uid(),

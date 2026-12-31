@@ -5,6 +5,8 @@ pub struct Capacity {
     cpu: f64,
     ram: f64,
     load: f64,
+    measured: u64,
+    disk: u64,
     #[serde(default)]
     cores: i64,
     #[serde(default)]
@@ -24,9 +26,30 @@ pub struct Capacity {
     #[serde(default)]
     swap_budget: i64,
 }
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
 impl Capacity {
+    fn check(&self, c: &Config) -> Result<()> {
+        if self.measured.abs_diff(now()) > 20 {
+            return Err(unavailable("Устарели данные узла"));
+        }
+        if self.disk < 1_073_741_824 {
+            return Err(bad("Недостаточно места на диске узла"));
+        }
+        if self.cpu < c.cpu {
+            return Err(bad("Недостаточно свободных CPU на узле"));
+        }
+        if self.ram < c.ram {
+            return Err(bad("Недостаточно RAM или разрешённого swap на узле"));
+        }
+        Ok(())
+    }
     pub fn fits(&self, c: &Config) -> bool {
-        self.cpu >= c.cpu && self.ram >= c.ram
+        self.check(c).is_ok()
     }
 }
 // Keep the wire format in CPU cores and GiB; quarters are exact in binary.
@@ -92,22 +115,23 @@ fn extra_swap(memory: i64, combined: i64) -> i64 {
     }
 }
 pub async fn launch_memory(c: &Config) -> Result<Option<(i64, i64)>> {
+    let cap = capacity().await?;
+    cap.check(c)?;
     if !swap_enabled() {
         return Ok(None);
-    }
-    let cap = capacity().await?;
-    if !cap.fits(c) {
-        return Err(bad("Недостаточно CPU, RAM или swap на узле"));
     }
     swap_limits((c.ram * 1024.) as i64, cap.physical_budget, cap.swap_budget)
         .map(Some)
         .ok_or_else(|| bad("Недостаточно физической памяти или swap на узле"))
 }
-pub async fn check_resume(name: &str) -> Result<()> {
-    if !swap_enabled() {
-        return Ok(());
+pub async fn check_resume(name: &str, c: &Config, world: &str) -> Result<()> {
+    let binding=docker(&["inspect","--format",r#"{{(index (index .HostConfig.PortBindings "25565/tcp") 0).HostPort}} {{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{end}}{{end}}"#,name]).await?;
+    if binding != format!("{} {world}/world", c.port) {
+        return Err(bad("Порт или каталог мира не соответствует конфигурации"));
     }
     let cap = capacity().await?;
+    cap.check(c)?;
+
     let r = docker(&[
         "inspect",
         "--format",
@@ -124,7 +148,9 @@ pub async fn check_resume(name: &str) -> Result<()> {
         return Err(unavailable("Нет данных о резерве ядра"));
     };
     if *memory <= 0
-        || *cpu <= 0
+        || *combined < *memory
+        || *combined != ((c.ram * 1024.) as i64 + 768) * 1048576
+        || *cpu != (c.cpu * 1_000_000_000.) as i64
         || *cpu as f64 / 1_000_000_000. > cap.cpu
         || limit_mib(*memory) > cap.physical_budget
         || extra_swap(*memory, *combined) > cap.swap_budget
@@ -133,13 +159,40 @@ pub async fn check_resume(name: &str) -> Result<()> {
     }
     Ok(())
 }
+// Include services outside the container engine in the host CPU sample.
+async fn cpu_ticks() -> Result<(u64, u64)> {
+    let bad_sample = || unavailable("Не удалось измерить загрузку CPU хоста");
+    let raw = fs::read_to_string("/proc/stat")
+        .await
+        .map_err(|_| bad_sample())?;
+    let fields = raw
+        .lines()
+        .next()
+        .ok_or_else(bad_sample)?
+        .split_whitespace()
+        .skip(1)
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| bad_sample())?;
+    if fields.len() != 8 {
+        return Err(bad_sample());
+    }
+    Ok((fields.iter().sum(), fields[3] + fields[4]))
+}
 async fn capacity() -> Result<Capacity> {
+    let measured = now();
     let raw = docker(&["info", "--format", "{{.NCPU}} {{.MemTotal}}"]).await?;
     let (cpu, mem) = raw
         .split_once(' ')
         .ok_or_else(|| unavailable("Нет данных о ресурсах"))?;
     let cpu = cpu.parse::<i64>().unwrap_or_default();
     let mem = mem.parse::<i64>().unwrap_or_default() / 1048576;
+    let before = if cfg!(target_os = "linux") {
+        Some(cpu_ticks().await?)
+    } else {
+        None
+    };
     let stats = docker(&[
         "stats",
         "--no-stream",
@@ -147,19 +200,49 @@ async fn capacity() -> Result<Capacity> {
         "{{.Name}} {{.CPUPerc}} {{.MemUsage}}",
     ])
     .await?;
+    let names = docker(&[
+        "ps",
+        "--filter",
+        "name=^/hosted-mc-",
+        "--format",
+        "{{.Names}}",
+    ])
+    .await?;
+    if names.lines().any(|name| {
+        !stats
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(name))
+    }) {
+        return Err(unavailable("Не получены метрики запущенных ядер"));
+    }
     let use_swap = swap_enabled();
     let (mut busy, mut used, mut allocated) = (0., 0., 0);
     let (mut gap, mut reserved_swap) = (0., 0_i64);
     for line in stats.lines() {
         let mut f = line.split_whitespace();
         let name = f.next().unwrap_or("");
-        busy += f
+        let invalid = || unavailable("Некорректные данные загрузки узла");
+        let percent = f
             .next()
-            .unwrap_or("")
-            .trim_end_matches('%')
-            .parse::<f64>()
-            .unwrap_or_default();
-        let current = game::memory_mb(line.splitn(3, ' ').nth(2).unwrap_or(""));
+            .and_then(|v| v.strip_suffix('%'))
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.)
+            .ok_or_else(invalid)?;
+        busy += percent;
+        let usage = f.next().ok_or_else(invalid)?;
+        let current = game::memory_mb(usage);
+        if !current.is_finite()
+            || current < 0.
+            || !usage
+                .trim_end_matches(char::is_alphabetic)
+                .parse::<f64>()
+                .is_ok_and(|v| v >= 0. && v.is_finite())
+        {
+            return Err(invalid());
+        }
+        if !name.starts_with("hosted-mc-") {
+            allocated += (percent * 10_000_000.).ceil() as i64;
+        }
         used += current;
         if name.starts_with("hosted-mc-") {
             let format = if use_swap {
@@ -189,8 +272,24 @@ async fn capacity() -> Result<Capacity> {
     if cpu < 1 || mem < 1 {
         return Err(unavailable("Не удалось измерить ресурсы"));
     }
-    let (free_cpu, mut free_ram) = available(cpu, mem, allocated, used);
-    let (mut swap_total, mut swap_free, mut physical_budget, mut swap_budget_mib) = (0, 0, 0, 0);
+    if let Some((total, idle)) = before {
+        let (end, rest) = cpu_ticks().await?;
+        if end <= total || rest < idle || rest - idle > end - total {
+            return Err(unavailable("Неполная выборка CPU"));
+        }
+        let host_busy = cpu as f64 * 100. * (1. - (rest - idle) as f64 / (end - total) as f64);
+        allocated += ((host_busy - busy).max(0.) * 10_000_000.).ceil() as i64;
+        busy = busy.max(host_busy);
+    }
+    let (free_cpu, _) = available(cpu, mem, allocated + 100_000_000, used);
+    let free_ram;
+    let (mut swap_total, mut swap_free, mut swap_budget_mib) = (0, 0, 0);
+    let physical_budget;
+    let available_mem = if cfg!(target_os = "linux") {
+        meminfo_mib(&fs::read_to_string("/proc/meminfo").await?, "MemAvailable")?
+    } else {
+        mem
+    };
     if use_swap {
         if docker(&["info", "--format", "{{.SwapLimit}}"]).await? != "true" {
             return Err(unavailable("Docker не поддерживает ограничения swap"));
@@ -207,8 +306,19 @@ async fn capacity() -> Result<Capacity> {
             reserved_swap,
         );
         free_ram = swap_java_capacity(physical_budget, swap_budget_mib);
+    } else {
+        physical_budget = swap_budget(mem, available_mem, used, gap, 0, 0).0;
+        free_ram = swap_java_capacity(physical_budget, 0);
+    }
+    let disk = storage::physical()
+        .await?
+        .saturating_sub((names.lines().count() as u64 + 1) * 16 * 1024 * 1024);
+    if now().abs_diff(measured) > 20 {
+        return Err(unavailable("Устарели данные узла"));
     }
     Ok(Capacity {
+        measured,
+        disk,
         cpu: free_cpu,
         ram: free_ram,
         cores: cpu,
@@ -268,15 +378,22 @@ impl Node {
         if self.id == 0 {
             return game::execute(id, action, c).await;
         }
-        if let Some(config) = c {
-            for m in &config.mods {
-                self.request(a, "jar")
-                    .timeout(Duration::from_secs(120))
-                    .body(fs::read(format!("data/cache/{}", m.file)).await?)
-                    .send()
-                    .await
-                    .and_then(|r| r.error_for_status())
-                    .map_err(|_| down())?;
+        if matches!(action, "start" | "resume" | "prepare" | "verify") {
+            let cfg = c.ok_or_else(denied)?;
+            let dir = storage::checked(id, cfg).await?;
+            let proof = uid();
+            let marker = format!("{dir}/.probe-{proof}");
+            fs::write(&marker, b"").await?;
+            let response = self
+                .request(a, &format!("{id}/probe-{proof}"))
+                .json(&cfg)
+                .send()
+                .await;
+            fs::remove_file(marker).await?;
+            if !response.is_ok_and(|r| r.status().is_success()) {
+                return Err(unavailable(
+                    "Узел не подтвердил доступ к общему разделу аккаунта",
+                ));
             }
         }
         let req = self.request(a, &format!("{id}/{action}")).json(&c);
@@ -287,11 +404,21 @@ impl Node {
         };
         let res = req.send().await.map_err(|_| down())?;
         if !res.status().is_success() {
+            let v = res.json::<V>().await.unwrap_or_default();
             return Err(unavailable(
-                "Узел отклонил команду. Проверьте состояние ядра и доступность узла",
+                v["error"].as_str().unwrap_or("Узел отклонил команду"),
             ));
         }
-        res.json().await.map_err(|_| down())
+        let reply: V = res.json().await.map_err(|_| down())?;
+        if action == "delete" && reply["removed"] != true {
+            return Err(unavailable("Узел не подтвердил очистку ядра"));
+        }
+        if matches!(action, "start" | "resume" | "prepare" | "verify")
+            && reply["port"] != c.ok_or_else(denied)?.port
+        {
+            return Err(unavailable("Узел не подтвердил игровой порт"));
+        }
+        Ok(reply)
     }
 }
 fn down() -> Error {
@@ -347,6 +474,12 @@ pub async fn select(a: &Shared, id: Option<i64>, c: &Config, live: bool) -> Resu
     }
     let mut all = nodes(a).await?;
     let caps = a.caps.lock().await;
+    if let Some(ref n) = fixed {
+        if !n.enabled {
+            return Err(bad("На назначенном узле запрещён запуск"));
+        }
+        caps.get(&n.id).ok_or_else(down)?.check(c)?;
+    }
     all.retain(|n| {
         n.enabled
             && fixed.as_ref().is_none_or(|f| f.id == n.id)
@@ -354,7 +487,9 @@ pub async fn select(a: &Shared, id: Option<i64>, c: &Config, live: bool) -> Resu
     });
     all.into_iter()
         .min_by(|x, y| caps[&x.id].load.total_cmp(&caps[&y.id].load))
-        .ok_or_else(|| bad("На доступных узлах нет места для этой конфигурации"))
+        .ok_or_else(|| {
+            bad("Нет узлов со свежими метриками и достаточными CPU, RAM и местом на диске")
+        })
 }
 #[derive(Deserialize)]
 pub struct Edit {
@@ -405,7 +540,7 @@ async fn agent(
     Path((id, action)): Path<(i64, String)>,
     Json(mut c): Json<Option<Config>>,
 ) -> Result {
-    if !(1..=39000).contains(&id) {
+    if id <= 0 {
         return Err(denied());
     }
     if let Some(c) = &mut c {
@@ -420,6 +555,16 @@ async fn agent(
             c.settings.insert("ACCEPTS_TRANSFERS".into(), json!(true));
         }
     }
+    if let Some(proof) = action.strip_prefix("probe-") {
+        let dir = storage::checked(id, c.as_ref().ok_or_else(denied)?).await?;
+        if proof.len() != 32
+            || !proof.bytes().all(|b| b.is_ascii_hexdigit())
+            || !fs::try_exists(format!("{dir}/.probe-{proof}")).await?
+        {
+            return Err(denied());
+        }
+        return ok();
+    }
     Ok(Json(game::execute(id, &action, c.as_ref()).await?))
 }
 pub fn worker(key: String) -> Router {
@@ -428,10 +573,6 @@ pub fn worker(key: String) -> Router {
         .route(
             "/worker/capacity",
             post(|| async { capacity().await.map(Json) }),
-        )
-        .route(
-            "/worker/jar",
-            post(|b: Bytes| async move { catalog::store(&b).await.map(Json) }),
         )
         .route("/worker/archive/{id}/{token}", post(migration::archive))
         .route("/worker/{id}/{action}", post(agent))
@@ -454,7 +595,7 @@ pub fn worker(key: String) -> Router {
 }
 
 pub async fn fleet(a: &App) -> Result<Vec<V>> {
-    let rows=sqlx::query("SELECT s.id,login,config,node,source,target,phase,error FROM servers s JOIN users u ON u.id=s.owner JOIN placement p ON p.server=s.id LEFT JOIN moves m ON m.server=s.id ORDER BY s.id")
+    let rows=sqlx::query("SELECT s.id,login,config,node,source,target,phase,error,port FROM servers s JOIN users u ON u.id=s.owner JOIN placement p ON p.server=s.id LEFT JOIN moves m ON m.server=s.id ORDER BY s.id")
         .fetch_all(&a.db).await?;
     let metrics = a.metrics.lock().await;
     let mut items = vec![];
@@ -462,7 +603,7 @@ pub async fn fleet(a: &App) -> Result<Vec<V>> {
         let id: i64 = r.get(0);
         let c: V =
             serde_json::from_str(r.get(2)).map_err(|_| bad("Не удалось прочитать конфигурацию"))?;
-        items.push(json!({"id":id,"owner":r.get::<String,_>(1),"name":c["name"],"cover":c["cover"],"ram":c["ram"],"cpu":c["cpu"],"node":r.get::<Option<i64>,_>(3),
+        items.push(json!({"id":id,"port":r.get::<i64,_>(8),"owner":r.get::<String,_>(1),"name":c["name"],"cover":c["cover"],"ram":c["ram"],"cpu":c["cpu"],"node":r.get::<Option<i64>,_>(3),
             "source":r.get::<Option<i64>,_>(4),"target":r.get::<Option<i64>,_>(5),"phase":r.get::<Option<String>,_>(6),"error":r.get::<Option<String>,_>(7),
             "stats":metrics.get(&id).cloned().unwrap_or(json!({"state":"off"}))}));
     }
@@ -483,6 +624,37 @@ mod resource_tests {
         let (physical, swap) = swap_budget(1936, 1437, 1014., 1000., 4076, 3000);
         assert_eq!((physical, swap), (0, 820));
         assert_eq!(swap_java_capacity(physical, swap), 0.);
+    }
+    #[test]
+    fn admission_requires_fresh_complete_capacity() {
+        let c:Config=serde_json::from_value(json!({"name":"test","cover":0,"loader":"Paper","version":"1.21.1","cpu":1.25,"ram":0.5,"settings":{},"mods":[]})).unwrap();
+        let mut cap = Capacity {
+            measured: now(),
+            disk: 1 << 30,
+            cpu: 1.25,
+            ram: 0.5,
+            ..Default::default()
+        };
+        assert!(cap.fits(&c));
+        for fail in [
+            Capacity {
+                cpu: 1.,
+                ..cap.clone()
+            },
+            Capacity {
+                ram: 0.25,
+                ..cap.clone()
+            },
+            Capacity {
+                disk: (1 << 30) - 1,
+                ..cap.clone()
+            },
+        ] {
+            assert!(!fail.fits(&c));
+        }
+        cap.measured -= 21;
+        assert!(!cap.fits(&c));
+        assert!(serde_json::from_value::<Capacity>(json!({"cpu":2,"ram":4,"load":0})).is_err());
     }
     #[test]
     fn quarter_units_are_not_rounded_up() {

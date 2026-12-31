@@ -6,14 +6,17 @@ services:
       - "127.0.0.1:8080:8080"
     environment:
       REDIS_URL: redis://redis:6379
+      HOSTED_STORAGE: /srv/hosted-accounts
       HOST_DATA: ${PWD}/data
       CURSEFORGE_API_KEY: ${CURSEFORGE_API_KEY:-}
+      GAME_PORT_RANGE: ${GAME_PORT_RANGE:-25565-25999}
       GAME_BIND: ${GAME_BIND:-127.0.0.1}
       SECURE_COOKIE: ${SECURE_COOKIE:-false}
       LARP_KEY: ${LARP_KEY:-}
       TRANSFER_BIND: ""
       BILLING: ${BILLING:-auto}
     volumes:
+      - /srv/hosted-accounts:/srv/hosted-accounts
       - ./data:/panel/data
       - /var/run/docker.sock:/var/run/docker.sock
     depends_on:

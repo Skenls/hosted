@@ -1,3 +1,4 @@
+import {storage} from '../../tests/storage.mjs'
 import { chromium } from 'playwright'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -6,10 +7,13 @@ import assert from 'node:assert/strict'
 mkdirSync('.cache', { recursive: true })
 const cwd = mkdtempSync('.cache/ui-')
 symlinkSync(resolve('web'), cwd + '/web')
+writeFileSync(cwd+'/docker',`#!/bin/sh
+if test "$1" = info; then echo '8 16746020864';fi
+`,{mode:0o700})
 const proc = spawn(resolve('target/debug/hosted'), [], {
   cwd,
   env: {
-    ...process.env,
+    ...process.env,...storage(cwd),
     BILLING: 'false',
     LARP_KEY: '',
     BIND: '127.0.0.1:18475',
@@ -56,12 +60,14 @@ try {
   await modal.getByLabel('Ключ узла').waitFor()
   await page.keyboard.press('Escape')
   const moves = []
+  const fixture = await (await page.request.get('http://127.0.0.1:18475/api/workspace')).json()
   await page.route('**/api/workspace*', async (route) => {
-    const data = await (await route.fetch()).json()
+    const data = structuredClone(fixture)
     data.nodes.push({ ...data.nodes[0], id: 5, url: 'https://example.test', capacity: { ...data.nodes[0].capacity, swap_enabled: true, swap_total: 4096, swap_free: 4076, physical_budget: 925, swap_budget: 3820, ram: 3.75, cpu: 2 } })
     data.fleet = [
       {
         id: 14,
+        port: 25578,
         name: 'Летняя долина',
         owner: 'alex',
         node: 0,

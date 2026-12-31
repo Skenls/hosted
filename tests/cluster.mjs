@@ -1,6 +1,7 @@
+import { storage } from './storage.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { spawn } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, writeFileSync, unlinkSync, readFileSync, existsSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { setTimeout as wait } from 'node:timers/promises'
 import assert from 'node:assert/strict'
@@ -14,8 +15,10 @@ function start(port, cores, extra) {
     `#!/bin/sh
 case "$1" in
  info) echo '${cores} 16746020864' ;;
- stats) echo 'example ${port === 19285 ? 380 : 10}.0% 50MiB / 3GiB' ;;
- ps) if test -f running; then echo running; fi ;;
+ stats) echo 'example ${port === 19285 ? 380 : 10}.0% 50MiB / 3GiB'
+ if test -f running; then echo 'hosted-mc-1 0% 64MiB / 8GiB';fi ;;
+ inspect) echo '4000000000 9395240960' ;;
+ ps) if test "$2" = -a && test -f running; then echo running; fi ;;
  run) printf '%s\\n' "$@" > arguments; touch running ;;
  stop) unlink running ;;
  exec) echo 'There are 0 of a max of 10 players online' ;;
@@ -26,7 +29,7 @@ esac
   const p = spawn(resolve('target/debug/hosted'), [], {
     cwd,
     env: {
-      PATH: cwd + ':' + process.env.PATH,
+      ...storage(cwd),
       BIND: '127.0.0.1:' + port,
       REDIS_URL: 'redis://127.0.0.1:6381/12',
       BILLING: 'true',
@@ -68,7 +71,7 @@ try {
   db.prepare('INSERT INTO nodes(url,secret) VALUES(?,?)').run(url, key)
   await post('nodes', { id: 0, enabled: false })
   const space = await post('workspace')
-  assert.equal(space.nodes[1].capacity.cpu, 4)
+  assert.equal(space.nodes[1].capacity.cpu, 2)
   assert(space.nodes[1].capacity.load > space.nodes[2].capacity.load)
   assert(!JSON.stringify(space).includes(key))
   const config = {
@@ -104,11 +107,28 @@ try {
   const after = await post('workspace')
   assert(after.users[0].balance <= 1690 && after.users[0].balance >= 1688)
   assert.equal(after.servers[0].node, 2)
+  writeFileSync(worker + '/disk', '1000000')
+  await post('servers/' + id + '/start', { eula: true }, 400)
+  assert(!existsSync(worker + '/running') && !existsSync(busy + '/running'))
+  unlinkSync(worker + '/disk')
   await post('servers/' + id + '/start', { eula: true })
   db.exec('UPDATE wallets SET cents=1;UPDATE placement SET tick=unixepoch()-12')
   for (let i = 0; i < 75 && existsSync(worker + '/running'); i++) await wait(250)
   assert(!existsSync(worker + '/running'))
   assert.equal((await post('workspace')).users[0].balance, 0)
+  db.exec('UPDATE wallets SET cents=3000 WHERE owner=1')
+  await post('nodes', { id: 0, enabled: false })
+  const second = await post('servers', save)
+  const requestStart = async (id) => {
+    const r = await fetch('http://127.0.0.1:19283/api/servers/' + id + '/start', {
+      method: 'POST',
+      headers: { cookie, 'content-type': 'application/json', 'x-hosted': '1' },
+      body: JSON.stringify({ eula: true }),
+    })
+    return r.status
+  }
+  assert.deepEqual((await Promise.all([requestStart(id), requestStart(second.id)])).sort(), [200, 400])
+  assert(!existsSync(busy + '/running'))
   db.close()
   console.log('Worker authentication, placement, billing and zero balance shutdown passed')
 } finally {

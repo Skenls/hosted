@@ -1,5 +1,6 @@
+import { storage } from './storage.mjs'
 // Isolated integration test. Workers share a daemon but use distinct random names.
-// Only the game process is replaced with sleep. Volumes, ports and archives are real.
+// Only the game process is replaced with sleep. Bind mounts and isolated host ports are real.
 import { DatabaseSync } from 'node:sqlite'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, writeFileSync, symlinkSync, unlinkSync } from 'node:fs'
@@ -29,13 +30,13 @@ const {spawnSync}=require('node:child_process')
 const prefix='${prefix}${i}-'
 const args=process.argv.slice(2).map(s=>s.replaceAll('hosted-mc-',prefix))
 if(args[0]==='info'){console.log("8 16746020864");process.exit()}
-if(args[0]==='stats'){console.log("0.3% 3MiB / 3GiB");process.exit()}
+if(args[0]==='ps' && args.at(-1)==='{{.Names}}')process.exit()
+if(args[0]==='stats'){console.log("example 0.3% 3MiB / 3GiB");process.exit()}
 if(args[0]==='exec'){console.log("There are 2 players");process.exit()}
 if(args.at(-1).startsWith('itzg/')){
   args.splice(-1,1,'--init','debian:bookworm-slim','sh','-c','trap "exit 0" TERM; sleep 3600 & wait')
-  args[args.indexOf('-p')+1]=args[args.indexOf('-p')+1].replace(/:\\d+:/,':'+(${port + 10 * i}+Number(args[args.indexOf('--name')+1].slice(-1)))+':')
 }
-if(args.includes('-xpf') && require("node:fs").existsSync('fail'))process.exit(1)
+if(args[0]==='create' && require("node:fs").existsSync('fail'))process.exit(1)
 if(args[0]==='volume'&&args[1]==='ls'){
  const out=spawnSync('${cli}',args,{encoding:'utf8'})
  process.stdout.write(out.stdout.replaceAll(prefix,'hosted-mc-'))
@@ -47,8 +48,9 @@ process.exit(spawnSync('${cli}',args,{stdio:'inherit'}).status)
   const proc = spawn(resolve('target/debug/hosted'), [], {
     cwd,
     env: {
-      PATH: cwd + ':' + process.env.PATH,
+      ...storage(cwd),
       BILLING: 'false',
+      GAME_PORT_RANGE: port + 30 + '-' + (port + 50),
       BIND: '127.0.0.1:' + (port + i),
       REDIS_URL: 'redis://127.0.0.1:6381/11',
       ...(i ? { WORKER_KEY: key } : {}),
@@ -135,6 +137,8 @@ try {
     '-c',
     'mkdir /data/world; head -c 5000000 /dev/urandom >/data/world/chunks',
   )
+  const ports = () => db.prepare('SELECT id,port FROM servers ORDER BY id').all()
+  const initial = ports()
   const hash = docker('exec', prefix + '1-1', 'sha256sum', '/data/world/chunks')
   await api('auth/login', admin)
   await api('nodes', { id: 2, enabled: true })
@@ -153,6 +157,12 @@ try {
   await api('migrate', { source: 2, target: 1, id: 2 })
   await done()
   assert.equal(docker('inspect', '--format', '{{.State.Status}}', prefix + '1-2'), 'created')
+  assert.deepEqual(ports(), initial)
+  const used = storage(base).HOSTED_STORAGE + '/2/used'
+  writeFileSync(used, '5000000000')
+  await api('servers/2/start', { eula: true }, 400)
+  assert.equal(docker('exec', prefix + '2-1', 'sha256sum', '/data/world/chunks'), hash)
+  unlinkSync(used)
   await api('servers/2/delete', {})
   await api('auth/login', user)
   await api('servers/1/delete', {})

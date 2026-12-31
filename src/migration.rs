@@ -1,13 +1,7 @@
-// Named world volumes contain the persistent game state. Recreate the runtime from the
-// panel configuration so bind paths, credentials and port bindings belong to the new host.
+// Persistent data stays on the account filesystem while runtime ownership changes.
 use super::*;
 use cluster::Node;
 use game::{docker, name};
-use sha2::{Digest, Sha256};
-use std::io::SeekFrom;
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-
-const BLOCK: usize = 4 * 1024 * 1024;
 fn owned(id: i64, volume: &str) -> bool {
     volume
         .strip_prefix(&format!("{}-", name(id)))
@@ -34,132 +28,25 @@ pub async fn volumes(id: i64) -> Result<Vec<String>> {
     .map(String::from)
     .collect())
 }
-async fn digest(path: &str) -> Result<String> {
-    let mut file = fs::File::open(path).await?;
-    let mut hash = Sha256::new();
-    let mut buf = vec![0; 128 * 1024];
-    loop {
-        let n = file.read(&mut buf).await?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buf[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
-}
-async fn tar(path: &str, volume: &str, restore: bool) -> Result<()> {
-    let mut cmd = tokio::process::Command::new("docker");
-    cmd.kill_on_drop(true).args([
-        "run",
-        "--rm",
-        "--network=none",
-        "--read-only",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=32",
-        "--memory=256m",
-        "-i",
-        "-v",
-    ]);
-    if restore {
-        cmd.arg(format!("{volume}:/world"))
-            .stdin(fs::File::open(path).await?.into_std().await);
-    } else {
-        cmd.arg(format!("{volume}:/world:ro"))
-            .stdout(fs::File::create(path).await?.into_std().await);
-    }
-    cmd.args([
-        "debian:bookworm-slim",
-        "tar",
-        "-C",
-        "/world",
-        if restore { "-xpf" } else { "-cpf" },
-        "-",
-    ]);
-    if !restore {
-        cmd.arg(".");
-    }
-    if !tokio::time::timeout(Duration::from_secs(1800), cmd.status())
-        .await
-        .map_err(|_| unavailable("Истекло время переноса"))??
-        .success()
-    {
-        return Err(unavailable("Не удалось перенести файлы мира"));
-    }
-    Ok(())
-}
 #[derive(Deserialize, Serialize)]
 pub struct Part {
     action: String,
-    volume: String,
-    offset: u64,
-    hash: String,
 }
 pub async fn archive(
     Path((id, token)): Path<(i64, String)>,
     Query(p): Query<Part>,
-    data: Bytes,
 ) -> Result<Bytes> {
-    if !(1..=39000).contains(&id)
-        || token.len() != 32
-        || !token.bytes().all(|b| b.is_ascii_hexdigit())
-        || data.len() > BLOCK
-    {
+    if id <= 0 || token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(denied());
     }
     let path = format!("data/move-{id}-{token}.tar");
-    let volume = &p.volume;
+
     match p.action.as_str() {
         "list" => return Ok(volumes(id).await?.join("\n").into()),
         "empty" => {
             if !game::status(id).await?.is_empty() || !volumes(id).await?.is_empty() {
                 return Err(bad("На целевом узле уже есть данные этого ядра"));
             }
-        }
-        "export" if owned(id, volume) => {
-            game::local_off(id).await?;
-            if !volumes(id).await?.contains(volume) {
-                return Err(denied());
-            }
-            tar(&path, volume, false).await?;
-            return Ok(digest(&path).await?.into());
-        }
-        "read" => {
-            let mut file = fs::File::open(path).await?;
-            file.seek(SeekFrom::Start(p.offset)).await?;
-            let mut buf = Vec::with_capacity(BLOCK);
-            file.take(BLOCK as u64).read_to_end(&mut buf).await?;
-            return Ok(buf.into());
-        }
-        "write" => {
-            let mut f = fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(p.offset == 0)
-                .open(path)
-                .await?;
-            if f.metadata().await?.len() != p.offset {
-                return Err(bad("Нарушен порядок передачи"));
-            }
-            f.seek(SeekFrom::Start(p.offset)).await?;
-            f.write_all(&data).await?;
-            f.flush().await?;
-        }
-        "import" if owned(id, volume) => {
-            if digest(&path).await? != p.hash {
-                return Err(bad("Контрольная сумма мира не совпала"));
-            }
-            if volumes(id).await?.contains(volume) {
-                return Err(bad("На узле уже есть такой мир"));
-            }
-            docker(&[
-                "volume",
-                "create",
-                "--label",
-                &format!("hosted.move={token}"),
-                volume,
-            ])
-            .await?;
-            tar(&path, volume, true).await?;
         }
         "discard" => {
             let all = volumes(id).await?;
@@ -199,89 +86,25 @@ struct Job {
     active: bool,
 }
 impl Job {
-    async fn part(
-        &self,
-        a: &App,
-        node: &Node,
-        action: &str,
-        volume: &str,
-        offset: u64,
-        hash: &str,
-        data: Bytes,
-    ) -> Result<Bytes> {
+    async fn op(&self, a: &App, node: &Node, action: &str) -> Result<()> {
         let p = Part {
             action: action.into(),
-            volume: volume.into(),
-            offset,
-            hash: hash.into(),
         };
         if node.id == 0 {
-            return archive(Path((self.id, self.token.clone())), Query(p), data).await;
+            archive(Path((self.id, self.token.clone())), Query(p)).await?;
+        } else {
+            node.request(a, &format!("archive/{}/{}", self.id, self.token))
+                .query(&p)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|_| {
+                    unavailable("Узел отклонил перенос. Проверьте версию узла и наличие копии мира")
+                })?;
         }
-        let mut res = node
-            .request(a, &format!("archive/{}/{}", self.id, self.token))
-            .query(&p)
-            .timeout(Duration::from_secs(1900))
-            .body(data)
-            .send()
-            .await
-            .map_err(|_| unavailable("Прервалась связь с узлом"))?;
-        if !res.status().is_success() || res.content_length().is_some_and(|n| n > BLOCK as u64) {
-            return Err(unavailable(
-                "Узел отклонил перенос. Проверьте версию узла, место и наличие копии мира",
-            ));
-        }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = res
-            .chunk()
-            .await
-            .map_err(|_| unavailable("Прервалась передача мира"))?
-        {
-            if bytes.len() + chunk.len() > BLOCK {
-                return Err(bad("Слишком большой блок данных"));
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        Ok(bytes.into())
+        Ok(())
     }
-    async fn op(&self, a: &App, node: &Node, action: &str) -> Result<Bytes> {
-        self.part(a, node, action, "", 0, "", Bytes::new()).await
-    }
-    async fn copy(&self, a: &App, c: &game::Config, list: &str) -> Result<()> {
-        for v in list.lines() {
-            if !owned(self.id, v) {
-                return Err(denied());
-            }
-            let hash = self
-                .part(a, &self.source, "export", v, 0, "", Bytes::new())
-                .await?;
-            let mut offset = 0;
-            loop {
-                let b = self
-                    .part(a, &self.source, "read", v, offset, "", Bytes::new())
-                    .await?;
-                let count = b.len();
-                if count == 0 {
-                    break;
-                }
-                self.part(a, &self.target, "write", v, offset, "", b)
-                    .await?;
-                offset += count as u64;
-                if count < BLOCK {
-                    break;
-                }
-            }
-            self.part(
-                a,
-                &self.target,
-                "import",
-                v,
-                0,
-                std::str::from_utf8(&hash).map_err(|_| denied())?,
-                Bytes::new(),
-            )
-            .await?;
-        }
+    async fn copy(&self, a: &App, c: &game::Config) -> Result<()> {
         self.target.command(a, self.id, "prepare", Some(c)).await?;
         if self.active {
             let guard = a.lock.lock().await;
@@ -293,7 +116,7 @@ impl Job {
                 return Err(bad("На целевом узле больше нет свободных ресурсов"));
             }
             billing::funds(a, game::read(a, self.id).await?.0, 1).await?;
-            self.target.command(a, self.id, "resume", None).await?;
+            self.target.command(a, self.id, "resume", Some(c)).await?;
             drop(guard);
             for _ in 0..120 {
                 let s = self.target.command(a, self.id, "sample", None).await?;
@@ -359,11 +182,18 @@ pub async fn enqueue(State(a): State<Shared>, h: HeaderMap, Json(m): Json<Move>)
 }
 impl Job {
     async fn rollback(&self, a: &App) -> Result<()> {
-        self.op(a, &self.target, "discard").await?;
+        let (_, c) = game::read(a, self.id).await?;
+        if c.storage.is_some() {
+            self.target.command(a, self.id, "delete", None).await?;
+        } else {
+            self.op(a, &self.target, "discard").await?;
+        }
         if self.active {
             let s = self.source.command(a, self.id, "sample", None).await?;
             if !matches!(s["state"].as_str(), Some("on" | "starting")) {
-                self.source.command(a, self.id, "resume", None).await?;
+                self.source
+                    .command(a, self.id, "resume", Some(&game::read(a, self.id).await?.1))
+                    .await?;
             }
             billing::meter(a, self.id, true).await?;
         }
@@ -383,14 +213,9 @@ impl Job {
         }
         if phase == "queued" {
             let (owner, c) = game::read(a, id).await?;
-            let list = self.op(a, &self.source, "list").await?;
-            let list = std::str::from_utf8(&list).map_err(|_| denied())?;
-            if !list
-                .lines()
-                .any(|v| v == format!("{}-{}-{}", name(id), c.loader, c.version))
-            {
-                return Err(bad("На исходном узле не найден мир"));
-            }
+            storage::ready(a, owner).await?;
+            storage::checked(id, &c).await?;
+            self.target.command(a, id, "verify", Some(&c)).await?;
             self.op(a, &self.target, "empty").await?;
             let guard = a.lock.lock().await;
             let s = self.source.command(a, id, "sample", None).await?;
@@ -426,7 +251,7 @@ impl Job {
                 ));
             }
             a.metrics.lock().await.insert(id, json!({"state":"off"}));
-            self.copy(a, &c, list).await?;
+            self.copy(a, &c).await?;
             let _guard = a.lock.lock().await;
             let mut tx = a.db.begin().await?;
             sqlx::query("UPDATE placement SET node=?,generation=generation+1,tick=CASE WHEN ? THEN unixepoch() END WHERE server=?")

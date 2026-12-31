@@ -7,9 +7,11 @@ services:
     environment:
       HOSTED_ROLE: worker
       WORKER_KEY: ${WORKER_KEY:?Set an independent worker key}
+      HOSTED_STORAGE: /srv/hosted-accounts
       HOST_DATA: ${PWD}/worker-data
       GAME_BIND: ${GAME_BIND:-127.0.0.1}
       HOSTED_USE_SWAP: ${HOSTED_USE_SWAP:-false}
     volumes:
+      - /srv/hosted-accounts:/srv/hosted-accounts
       - ./worker-data:/panel/data
       - /var/run/docker.sock:/var/run/docker.sock
