@@ -1,4 +1,5 @@
 :root {
+  -webkit-text-size-adjust: 100%;
   --ink: #19202b;
   --muted: #586574;
   --line: #e4e9ef;
@@ -23,11 +24,14 @@ body:before {
   content: '';
   position: fixed;
   inset: 0;
-  background: url('/valley.png') center bottom/100% 100% no-repeat;
+  background: url('./art/valley.webp') center bottom/cover no-repeat;
   z-index: -1;
 }
 body {
-  overflow-x: hidden;
+  overflow-x: clip;
+  min-height: 100dvh;
+  padding-inline: env(safe-area-inset-left) env(safe-area-inset-right);
+  padding-bottom: env(safe-area-inset-bottom);
 }
 button,
 input,
@@ -61,10 +65,10 @@ button,
 }
 button:hover,
 .file:hover {
-  background: #edf1f6;
+  background-color: #edf1f6;
 }
 button:active {
-  background: var(--line);
+  background-color: var(--line);
 }
 button:disabled {
   opacity: 0.55;
@@ -132,6 +136,7 @@ a {
   color: var(--blue);
 }
 header {
+  padding-top: env(safe-area-inset-top);
   background: white;
   border-bottom: 1px solid #19202b10;
   position: relative;
@@ -285,18 +290,21 @@ main {
 .art0,
 .art1,
 .art2 {
-  background-image: url('/biomes.png');
-  background-size: 100% 302%;
+  background-size: cover;
+  background-position: center;
   background-repeat: no-repeat;
 }
 .art0 {
-  background-position: center top;
+  background-image: url('./art/biome-0-480.webp');
+  background-image: image-set(url('./art/biome-0-480.webp') 1x, url('./art/biome-0-960.webp') 2x);
 }
 .art1 {
-  background-position: center;
+  background-image: url('./art/biome-1-480.webp');
+  background-image: image-set(url('./art/biome-1-480.webp') 1x, url('./art/biome-1-960.webp') 2x);
 }
 .art2 {
-  background-position: center bottom;
+  background-image: url('./art/biome-2-480.webp');
+  background-image: image-set(url('./art/biome-2-480.webp') 1x, url('./art/biome-2-960.webp') 2x);
 }
 .banner,
 .preview {
@@ -486,7 +494,7 @@ main {
   margin-left: -2px;
 }
 .faces b {
-  background: #edf1f6;
+  background-color: #edf1f6;
   display: grid;
   place-items: center;
   font-size: 13px;
@@ -557,7 +565,6 @@ main {
   }
   .empty span {
     width: 32%;
-    background-size: 275% 304%;
     margin-right: 4px;
   }
 }
@@ -569,7 +576,7 @@ dialog {
   border-radius: 22px;
   color: inherit;
   box-shadow: var(--float);
-  max-height: 92dvh;
+  max-height: calc(92dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom));
 }
 dialog.wide {
   width: min(740px, 94vw);
@@ -581,7 +588,7 @@ body:has(dialog[open]) {
   overflow: hidden;
 }
 .modal {
-  max-height: 91dvh;
+  max-height: inherit;
   display: flex;
   flex-direction: column;
 }
@@ -805,7 +812,6 @@ input[type='checkbox'] {
   height: 42px;
   flex-shrink: 0;
   border-radius: 8px;
-  background-size: 260% 304%;
 }
 .danger,
 [role='alert'] {
@@ -845,10 +851,10 @@ input[type='checkbox'] {
     padding-right: 16px;
   }
 }
-@media (max-width: 900px) {
+@media (max-width: 980px) {
   .bar {
     height: auto;
-    grid-template-columns: 1fr auto;
+    grid-template-columns: auto minmax(0, 1fr);
     padding-top: 12px;
     row-gap: 6px;
   }
@@ -868,7 +874,7 @@ input[type='checkbox'] {
 }
 @media (max-width: 680px) {
   body:before {
-    background-size: auto 100%;
+    background-image: url('./art/valley-small.webp');
   }
   main {
     width: 92%;
@@ -882,12 +888,13 @@ input[type='checkbox'] {
   }
   .tools > div,
   .tools > div button {
-    flex: 1;
+    min-width: 0;
     width: 100%;
   }
   .tools > div button {
     font-size: 14px;
-    padding: 0 10px;
+    flex: 1 1 auto;
+    padding: 0 6px;
   }
   .bar {
     padding: 8px 4% 0;
@@ -899,13 +906,16 @@ input[type='checkbox'] {
     width: 29px;
   }
   nav {
-    justify-content: flex-start;
+    display: grid;
+    grid-template-columns: auto auto auto;
+    justify-content: stretch;
+    overflow: visible;
     gap: 2px;
   }
   nav button {
     font-size: 14px;
-    padding: 0 10px;
-    height: 38px;
+    padding: 0 4px;
+    min-height: 44px;
   }
   nav button svg {
     display: none;
@@ -913,24 +923,27 @@ input[type='checkbox'] {
   .account button {
     font-size: 14px;
   }
-  .stack {
-    touch-action: pan-y;
-    cursor: auto;
-  }
-  .stack .tile {
-    position: relative !important;
-    width: 100% !important;
-    margin-bottom: 16px;
-    touch-action: pan-y;
-    cursor: auto;
-  }
+}
+.stack {
+  touch-action: pan-y;
+  cursor: auto;
+}
+.stack .tile {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+  margin-bottom: 16px;
+  touch-action: pan-y;
+  cursor: auto;
+}
+@media (max-width: 980px) {
   .grip {
     display: none;
   }
   .dock {
     max-width: 96vw;
     gap: 1px;
-    bottom: 14px;
+    bottom: calc(14px + env(safe-area-inset-bottom));
   }
   .dock button {
     width: 32px;
@@ -938,16 +951,18 @@ input[type='checkbox'] {
   .dock i {
     margin: 0 2px;
   }
-  .remove {
-    opacity: 1;
-  }
-  .stack .layer {
-    transform: none !important;
-    height: auto !important;
-  }
-  .stack .widget {
-    height: 158px;
-  }
+}
+.stack .remove {
+  opacity: 1;
+}
+.stack .layer {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.stack .widget {
+  height: 158px;
+}
+@media (max-width: 680px) {
   .formgrid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -996,9 +1011,21 @@ main {
   font-size: 14px;
   z-index: 4;
 }
-@media (min-width: 681px) {
+@media (min-width: 681px) and (max-width: 980px) {
+  main:not(.fleet) {
+    padding-top: 24px;
+  }
+  main:not(.fleet) .tools {
+    padding-right: 98px;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
   .mobileMode {
-    top: 72px;
+    top: 29px;
+  }
+  .stack .layer {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    column-gap: 16px;
   }
 }
 @media (max-width: 680px) {
@@ -1008,13 +1035,7 @@ main {
   }
   .tools h1 {
     max-width: calc(100% - 86px);
-    overflow: hidden;
-  }
-}
-@media (max-width: 420px) {
-  nav:has(button:nth-child(4)) button {
-    font-size: 12px;
-    padding: 0 6px;
+    overflow-wrap: anywhere;
   }
 }
 @media (max-width: 355px) {
@@ -1191,7 +1212,7 @@ main {
   padding: 0 12px;
   font-size: 13px;
 }
-@media (max-width: 1180px) {
+@media (min-width: 981px) and (max-width: 1180px) {
   nav:has(button:nth-child(5)) button {
     padding: 0 8px;
     font-size: 14px;
@@ -1205,16 +1226,8 @@ main {
   }
 }
 @media (max-width: 980px) {
-  .bar:has(nav button:nth-child(5)) {
-    grid-template-columns: 1fr auto;
-    height: auto;
-    padding-top: 10px;
-    row-gap: 6px;
-  }
-  nav:has(button:nth-child(5)) {
-    grid-area: 2/1/3/3;
-    overflow: auto;
-    padding-bottom: 8px;
+  nav:has(button:nth-child(5)) button {
+    padding-inline: 8px;
   }
   .fleet-body {
     display: block;
@@ -1250,7 +1263,8 @@ main {
     display: inline-block;
   }
   .world-row {
-    grid-template-columns: 42px 1fr auto;
+    grid-template-columns: 42px minmax(0, 1fr) auto;
+    overflow-wrap: anywhere;
     gap: 6px 10px;
     font-size: 14px;
   }
@@ -1278,20 +1292,107 @@ main {
     display: block;
   }
 }
-@media (max-width: 500px) {
+
+.account button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.account .face {
+  flex: none;
+}
+@media (max-width: 980px) {
+  .account,
+  .account button {
+    min-width: 0;
+    max-width: 100%;
+  }
+  .account {
+    padding-left: 8px;
+  }
+  .desktop:not(.stack) {
+    overflow: clip;
+    min-height: 60dvh;
+  }
+  .tools h1 button {
+    max-width: 100%;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    height: auto;
+  }
+}
+@media (max-width: 680px) {
+  nav:has(button:nth-child(5)) {
+    display: grid;
+    grid-template-columns: auto auto auto;
+    justify-content: stretch;
+    overflow: visible;
+  }
+  nav button {
+    min-height: 44px;
+    padding: 0 4px;
+  }
+  nav:has(button:nth-child(5)) {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
   nav:has(button:nth-child(5)) button {
-    font-size: clamp(11px, 3.2vw, 14px);
-    padding: 0 1.4vw;
+    grid-column: span 2;
+    padding-inline: 3px;
+    font-size: clamp(12px, 3.6vw, 15px);
   }
-  nav:has(button:nth-child(5)) button:first-child {
-    font-size: 0;
-    gap: 0;
-    min-width: 32px;
-  }
-  nav:has(button:nth-child(5)) button:first-child svg {
-    display: block;
+  nav:has(button:nth-child(5)) button:nth-child(n + 4) {
+    grid-column: span 3;
   }
   .account button {
-    max-width: 48vw;
+    gap: 4px;
+    padding: 0 4px;
+  }
+  .account .face {
+    width: 28px;
+    height: 28px;
+  }
+  input:not([type='checkbox']),
+  select {
+    min-width: 0;
+    max-width: 100%;
+    font-size: 16px;
+  }
+  .footer,
+  .fleet .row {
+    flex-wrap: wrap;
+  }
+  .footer button,
+  .fleet .row button {
+    padding-inline: 10px;
+  }
+
+  .heading,
+  .footer,
+  .sections {
+    flex-shrink: 0;
+  }
+  .scroll {
+    min-height: 0;
+  }
+  .round {
+    min-width: 40px;
+    min-height: 40px;
+  }
+  .stack .values {
+    gap: 4px;
+    flex-wrap: wrap;
+  }
+  .stack .card {
+    min-height: 286px;
+    height: auto;
+  }
+}
+
+@media (max-height: 520px) {
+  .modal {
+    display: block;
+    overflow-y: auto;
+  }
+  .scroll {
+    overflow: visible;
   }
 }

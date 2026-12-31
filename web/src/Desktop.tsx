@@ -153,8 +153,8 @@ function Widget({ kind, space, hide }: { kind: string; space: Space; hide: () =>
   const now = kind === 'cpu' ? cpu : (100 * mem) / Math.max(1, cap * 1024)
   const [history, setHistory] = useState<number[]>(space.me ? [] : kind === 'cpu' ? cpuDemo : ramDemo)
   useEffect(() => {
-    setHistory((old) => [...old.slice(-35), now])
-  }, [space.servers])
+    if (kind === 'ram' || kind === 'cpu') setHistory((old) => [...old.slice(-35), now])
+  }, [kind, space.servers])
   const [time, tick] = useState(new Date())
   useEffect(() => {
     if (kind === 'clock') {
@@ -220,7 +220,7 @@ function Widget({ kind, space, hide }: { kind: string; space: Space; hide: () =>
 type Props = Actions & { space: Space; save: (layout: Layout) => void; add: () => void }
 export function Desktop({ space, save, add, ...actions }: Props) {
   const ref = useRef<HTMLDivElement>(null)
-  const [width, setWidth] = useState(1100),
+  const [width, setWidth] = useState(() => document.documentElement.clientWidth),
     [zoom, scale] = useState(1),
     [pan, setPan] = useState<Point>({ x: 0, y: 0 }),
     [hand, tool] = useState(false)
@@ -232,8 +232,18 @@ export function Desktop({ space, save, add, ...actions }: Props) {
     return () => obs.disconnect()
   }, [])
   const [free, freeMode] = useState(false)
-  const narrow = width < 630,
-    mobile = narrow && !free
+  const [narrow, setNarrow] = useState(() => matchMedia('(max-width: 980px)').matches)
+  useEffect(() => {
+    const media = matchMedia('(max-width: 980px)')
+    const update = () => {
+      setNarrow(media.matches)
+      freeMode(false)
+      reset()
+    }
+    media.addEventListener('change', update)
+    return () => media.removeEventListener('change', update)
+  }, [])
+  const mobile = narrow && !free
   const area = narrow && free ? 1120 : width
   const cols = mobile ? 1 : area < 960 ? 2 : 3,
     gap = mobile ? 16 : 22
@@ -277,7 +287,7 @@ export function Desktop({ space, save, add, ...actions }: Props) {
   const occupied: { x: number; y: number; h: number }[] = []
   function tile(key: string, i: number, base: number, step: number, child: ReactNode) {
     let p = { x: (i % cols) * (w + gap), y: base + Math.floor(i / cols) * step }
-    if (positions[key]) p = { x: dimension(positions[key].x), y: dimension(positions[key].y) }
+    if (!mobile && positions[key]) p = { x: dimension(positions[key].x), y: dimension(positions[key].y) }
 
     occupied.push({ ...p, h: step - gap })
     const point = drag?.key === key ? drag.point : p
@@ -337,6 +347,7 @@ export function Desktop({ space, save, add, ...actions }: Props) {
       {narrow && (
         <button
           className="mobileMode"
+          aria-label={free ? "Список" : "Холст"}
           onClick={() => {
             freeMode(!free)
             reset()

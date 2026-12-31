@@ -11,7 +11,7 @@ const phase = {
 }
 const title = (node: NodeInfo) => node.url.replace(/^https?:\/\//, '') || 'Сервер панели'
 type Props = { space: Space; offline: boolean; refresh: () => Promise<void>; connect: () => void }
-export function Fleet({ space, offline, refresh, connect }: Props) {
+export default function Fleet({ space, offline, refresh, connect }: Props) {
   const nodes = space.nodes || [],
     worlds = space.fleet || []
   const [current, select] = useState(0)

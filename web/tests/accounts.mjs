@@ -1,5 +1,5 @@
-import {storage} from '../../tests/storage.mjs'
-import { chromium } from 'playwright'
+import { storage } from '../../tests/storage.mjs'
+import { chromium, webkit } from 'playwright'
 import { spawn, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
@@ -21,11 +21,16 @@ const proc = spawn(resolve('target/debug/hosted'), [], {
   },
   stdio: ['ignore', 'pipe', 'inherit'],
 })
-const browser = await chromium.launch({ executablePath: process.env.CHROMIUM })
-const page = await browser.newPage({ viewport: { width: 1344, height: 900 } })
+const mobile = !!process.env.WEBKIT
+const browser = await (mobile ? webkit : chromium).launch({ executablePath: process.env.WEBKIT || process.env.CHROMIUM })
+const viewport = mobile ? { width: 320, height: 844 } : { width: 1344, height: 900 }
+const page = await browser.newPage({ viewport, isMobile: mobile, hasTouch: mobile })
 page.setDefaultTimeout(5000)
 page.on('pageerror', console.log)
-const click = (name, root = page) => root.getByRole('button', { name, exact: true }).click()
+const click = (name, root = page) => {
+  const button = root.getByRole('button', { name, exact: true })
+  return mobile ? button.tap() : button.click()
+}
 const modal = page.getByRole('dialog')
 const pass = crypto.randomUUID()
 async function login(username) {
@@ -38,7 +43,13 @@ try {
     proc.once('exit', () => fail(new Error('API did not start')))
     proc.once('error', fail)
   })
-  await page.goto('http://127.0.0.1:18475/')
+  const home = await page.goto('http://127.0.0.1:18475/')
+  assert.equal(home.headers()['cache-control'], 'no-store')
+  const bundle = await page.locator('script[type=module]').getAttribute('src')
+  const resource = await page.request.get(new URL(bundle, page.url()).href)
+  assert.match(resource.headers()['cache-control'], /immutable/)
+  const session = await page.request.get(new URL('/api/workspace',page.url()).href)
+  assert.equal(session.headers()['cache-control'], 'no-store')
   await page.waitForTimeout(300)
   await click('Войти')
   await login('operator')
@@ -48,14 +59,14 @@ try {
   await click('Пользователи')
   await click('Игровые узлы')
   await page.getByRole('heading', { name: 'Сервер панели' }).waitFor()
-  for (const width of [1440, 820, 375]) {
+  for (const width of [1440, 820, 320, 375, 390, 430]) {
     await page.setViewportSize({ width, height: 844 })
     await page.waitForTimeout(200)
     await page.screenshot({ path: '.cache/fleet-' + width + '.png' })
     assert(await page.locator('nav').evaluate((el) => el.scrollWidth <= el.clientWidth))
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
   }
-  await page.setViewportSize({ width: 1344, height: 900 })
+  await page.setViewportSize(viewport)
   await click('Подключить узел')
   await modal.getByLabel('Ключ узла').waitFor()
   await page.keyboard.press('Escape')
@@ -103,7 +114,7 @@ try {
   ])
   await page.unroute('**/api/workspace*')
   await page.unroute('**/api/migrate')
-  await page.setViewportSize({ width: 1344, height: 900 })
+  await page.setViewportSize(viewport)
   await click('Рабочий стол')
   await click('Пользователи')
   await click('Добавить пользователя')
@@ -174,6 +185,7 @@ try {
   await modal.getByText(/Владелец панели отключил/).waitFor()
   console.log('Real UI / API / Redis / SQLite passed')
 } catch (e) {
+  await page.screenshot({path:'.cache/accounts-error.png'})
   console.error(e.message)
   process.exitCode = 1
 } finally {

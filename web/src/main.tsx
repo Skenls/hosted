@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState, type FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Box,
@@ -23,8 +23,6 @@ import {
 import '@fontsource-variable/tiktok-sans'
 import './style.css'
 import { Desktop, Face, initial, widgets, Status } from './Desktop'
-import { Fleet } from './Fleet'
-import { Editor } from './Editor'
 import {
   api,
   money,
@@ -37,6 +35,9 @@ import {
   type Space,
   type User,
 } from './model'
+
+const Fleet = lazy(() => import('./Fleet'))
+const Editor = lazy(() => import('./Editor'))
 
 function App() {
   const [serversPage, page] = useState(location.hash === '#servers')
@@ -107,14 +108,29 @@ function App() {
     set(data.me ? data : local())
   }
   useEffect(() => {
-    const load = () =>
-      refresh(space.owner)
-        .catch(() => down(true))
-        .finally(() => ready(true))
-    load()
-    const t = setInterval(load, serversPage && me.admin ? 4000 : 12000)
-    return () => clearInterval(t)
-  }, [space.owner, serversPage])
+    refresh().catch(() => down(true)).finally(() => ready(true))
+  }, [])
+  useEffect(() => {
+    if (!loaded) return
+    let pending = false
+    const load = async () => {
+      if (document.hidden || pending) return
+      pending = true
+      try {
+        await refresh(space.owner || undefined)
+      } catch {
+        down(true)
+      } finally {
+        pending = false
+      }
+    }
+    const timer = setInterval(load, serversPage && me.admin ? 4000 : 12000)
+    document.addEventListener('visibilitychange', load)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', load)
+    }
+  }, [loaded, space.owner, serversPage, me.admin])
   useEffect(() => {
     if (panel) {
       dialog.current?.showModal()
@@ -282,7 +298,7 @@ function App() {
                 )}
                 <button onClick={() => open('Профиль')}>
                   <Face i={me.id % 8} />
-                  {me.login}
+                  <span>{me.login}</span>
                   <ChevronDown size={16} />
                 </button>
               </>
@@ -291,12 +307,14 @@ function App() {
         </div>
       </header>
       {serversPage && me.admin ? (
-        <Fleet
-          space={space}
-          offline={offline}
-          refresh={() => refresh(space.owner)}
-          connect={() => open('Подключить узел')}
-        />
+        <Suspense fallback={<main aria-busy="true">Загружаем серверы…</main>}>
+          <Fleet
+            space={space}
+            offline={offline}
+            refresh={() => refresh(space.owner)}
+            connect={() => open('Подключить узел')}
+          />
+        </Suspense>
       ) : (
         <main>
           <div className="tools">
@@ -370,16 +388,18 @@ function App() {
           </div>
           {error && <div role="alert">{error}</div>}
           {isEditor ? (
-            <Editor
-              space={space}
-              server={server}
-              busy={busy}
-              admin={me.admin}
-              guest={guest}
-              curse={space.curse}
-              mods={panel === 'Настроить моды'}
-              submit={save}
-            />
+            <Suspense fallback={<div className="scroll" aria-busy="true">Открываем настройки…</div>}>
+              <Editor
+                space={space}
+                server={server}
+                busy={busy}
+                admin={me.admin}
+                guest={guest}
+                curse={space.curse}
+                mods={panel === 'Настроить моды'}
+                submit={save}
+              />
+            </Suspense>
           ) : (
             <div className="scroll">
               {panel === 'Виджеты' && (

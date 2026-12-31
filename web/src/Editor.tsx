@@ -163,7 +163,7 @@ type Props = {
   busy: boolean
   submit: (c: Config, file?: File) => void
 }
-export function Editor({ space, server, admin, guest, curse, mods, busy, submit }: Props) {
+export default function Editor({ space, server, admin, guest, curse, mods, busy, submit }: Props) {
   const [c, set] = useState<Config>(server || blank),
     [tab, show] = useState(mods ? 'Моды' : 'Сборка')
   const [file, pick] = useState<File>(),

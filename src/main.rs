@@ -505,9 +505,15 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 {
                     return denied().into_response();
                 }
+                let asset = req.uri().path().starts_with("/assets/");
                 let mut r = next.run(req).await;
+                let cache = if asset && r.status().is_success() {
+                    "public, max-age=31536000, immutable"
+                } else {
+                    "no-store"
+                };
                 let headers=r.headers_mut();
-                headers.insert("cache-control", "no-store".parse().unwrap());
+                headers.insert("cache-control", cache.parse().unwrap());
                 headers.insert("x-content-type-options","nosniff".parse().unwrap());
                 headers.insert("referrer-policy","no-referrer".parse().unwrap());
                 headers.insert("content-security-policy","default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'".parse().unwrap());
